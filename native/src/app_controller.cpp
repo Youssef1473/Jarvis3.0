@@ -679,6 +679,9 @@ void AppController::handle_ctrl_json(const std::string& json_utf8) {
                 frame.bgra_pixels, frame.width, frame.height);
             resp["ocr_ok"] = ocr.ok;
             resp["ocr_text"] = ocr.text;
+            if (!ocr.ok && !ocr.error.empty()) {
+                resp["ocr_error"] = ocr.error;
+            }
         }
         (void)pipe_server_.send_control(resp.dump());
         return;

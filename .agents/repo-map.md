@@ -1,4 +1,4 @@
-<!-- graphify_head_sha: 0000000 | generated_utc: 2026-12-02T13:39:38Z | stale_after_commits: 10 -->
+<!-- graphify_head_sha: 562fd28 | generated_utc: 2026-12-02T13:39:38Z | stale_after_commits: 10 -->
 # Repository Architecture Map
 
 > Generated from `graphify-out/GRAPH_REPORT.md` (123 files, 1,883 nodes, 3,429 edges, 124 communities).

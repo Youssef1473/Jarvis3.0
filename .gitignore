@@ -1,5 +1,6 @@
 # CMake / MSVC / Qt / vcpkg build outputs
 build/
+dist/
 out/
 vcpkg_installed/
 .vs/
