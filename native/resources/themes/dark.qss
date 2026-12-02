@@ -1,0 +1,53 @@
+/* Flat dark stylesheet — strict CPU QPainter rendering, zero GPU blur/shadow effects */
+QMainWindow, QWidget {
+    background-color: #121417;
+    color: #E6EAF0;
+    font-family: "Segoe UI";
+    font-size: 13px;
+}
+
+QTabWidget::pane {
+    border: 1px solid #262B33;
+    background-color: #16191D;
+}
+
+QTabBar::tab {
+    background-color: #16191D;
+    color: #9AA4B2;
+    padding: 8px 14px;
+    border: 1px solid #262B33;
+    border-bottom: none;
+}
+
+QTabBar::tab:selected {
+    background-color: #1E232A;
+    color: #FFFFFF;
+}
+
+QLabel#stateBadge, QLabel#gpuBadge, QLabel#statusBadge {
+    background-color: #1E232A;
+    border: 1px solid #323A46;
+    padding: 4px 10px;
+}
+
+QWidget#confirmationCard {
+    background-color: #211B16;
+    border: 1px solid #D97706;
+}
+
+QPlainTextEdit, QLineEdit, QListWidget, QTableWidget {
+    background-color: #0E1013;
+    border: 1px solid #262B33;
+    color: #E6EAF0;
+}
+
+QPushButton {
+    background-color: #232933;
+    color: #E6EAF0;
+    border: 1px solid #323A46;
+    padding: 6px 12px;
+}
+
+QPushButton:hover {
+    background-color: #2C3440;
+}

@@ -1,0 +1,32 @@
+# CMake / MSVC / Qt / vcpkg build outputs
+build/
+out/
+vcpkg_installed/
+.vs/
+CMakeUserPresets.json
+*.log
+
+# Python virtualenvs, caches & test artifacts
+brain/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pytest_tmp/
+*.egg-info/
+
+# Runtime SQLite databases, user profile & large ONNX model weights
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/user_profile.md
+brain/data/
+models/*.onnx
+
+# Agent scratch & machine-local graphify caches
+.agents/state/
+.superpowers/
+graphify-out/cache/
+graphify-out/.graphify_*
+graphify-out/cost.json
+graphify-out/manifest.json

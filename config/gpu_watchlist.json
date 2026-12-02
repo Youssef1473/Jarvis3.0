@@ -1,0 +1,19 @@
+{
+  "watchlist_executables": [
+    "cyberpunk2077.exe",
+    "eldenring.exe",
+    "valorant.exe",
+    "cs2.exe",
+    "steam.exe",
+    "epicgameslauncher.exe",
+    "blender.exe",
+    "davinciresolve.exe",
+    "unrealengine.exe",
+    "cl.exe",
+    "link.exe",
+    "nvcc.exe"
+  ],
+  "vram_threshold_mb": 1200,
+  "vram_poll_hz": 0.5,
+  "cooldown_seconds": 10
+}

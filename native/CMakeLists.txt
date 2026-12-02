@@ -1,0 +1,176 @@
+cmake_minimum_required(VERSION 3.26)
+
+include(FetchContent)
+
+set(CMAKE_AUTOUIC OFF)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+
+find_package(Qt6 6.7 REQUIRED COMPONENTS Core Gui Widgets)
+qt_standard_project_setup()
+
+FetchContent_Declare(
+    nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG v3.11.3
+    GIT_SHALLOW TRUE
+)
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(nlohmann_json)
+
+FetchContent_Declare(
+    Catch2
+    GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+    GIT_TAG v3.7.1
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(Catch2)
+
+add_library(jarvis_core_lib STATIC
+    src/audio/wasapi_capture.cpp
+    src/audio/wasapi_render.cpp
+    src/audio/wasapi_volume.cpp
+    src/audio/vad_wakeword.cpp
+    src/audio/barge_in_controller.cpp
+    src/ipc/named_pipe_server.cpp
+    src/ipc/ollama_supervisor.cpp
+    src/ipc/worker_supervisor.cpp
+    src/guard/gpu_guard.cpp
+    src/guard/process_watcher.cpp
+    src/guard/vram_monitor.cpp
+    src/security/policy_engine.cpp
+    src/security/job_sandbox.cpp
+    src/security/process_launcher.cpp
+    src/system/app_paths.cpp
+    src/system/everything_ipc.cpp
+    src/vision/dxgi_capture.cpp
+    src/vision/privacy_filter.cpp
+    src/vision/winrt_ocr.cpp
+    src/ui/main_window.cpp
+    src/ui/transcript_panel.cpp
+    src/ui/confirmation_card.cpp
+    src/ui/memory_editor_tab.cpp
+    src/ui/audit_log_tab.cpp
+    src/app_controller.cpp
+    include/jarvis/app_controller.hpp
+    include/jarvis/ui/main_window.hpp
+    include/jarvis/ui/transcript_panel.hpp
+    include/jarvis/ui/confirmation_card.hpp
+    include/jarvis/ui/memory_editor_tab.hpp
+    include/jarvis/ui/audit_log_tab.hpp
+)
+target_include_directories(jarvis_core_lib PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_features(jarvis_core_lib PUBLIC cxx_std_20)
+target_compile_definitions(jarvis_core_lib PUBLIC QT_NO_KEYWORDS NOMINMAX)
+if(MSVC)
+    target_compile_options(jarvis_core_lib PUBLIC /await:strict)
+endif()
+target_link_libraries(jarvis_core_lib PUBLIC
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    nlohmann_json::nlohmann_json
+    ole32
+    oleaut32
+    avrt
+    mmdevapi
+    user32
+    d3d11
+    dxgi
+    wbemuuid
+    windowsapp
+    ws2_32
+)
+
+add_executable(jarvis_core WIN32
+    src/main.cpp
+    resources/resources.qrc
+)
+target_link_libraries(jarvis_core PRIVATE jarvis_core_lib)
+set_target_properties(jarvis_core PROPERTIES
+    OUTPUT_NAME "jarvis_core"
+)
+add_custom_command(TARGET jarvis_core POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:Qt6::Core>
+        $<TARGET_FILE:Qt6::Gui>
+        $<TARGET_FILE:Qt6::Widgets>
+        $<TARGET_FILE_DIR:jarvis_core>
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        $<TARGET_FILE_DIR:jarvis_core>/platforms
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:Qt6::QWindowsIntegrationPlugin>
+        $<TARGET_FILE_DIR:jarvis_core>/platforms
+    COMMENT "Deploying minimal Qt6 runtime DLLs and qwindows plugin"
+)
+
+add_executable(phase1_spsc_alloc_test
+    tests/phase1_spsc_alloc_test.cpp
+)
+target_link_libraries(phase1_spsc_alloc_test PRIVATE
+    jarvis_core_lib
+    Catch2::Catch2WithMain
+)
+add_test(NAME phase1_spsc_alloc_test COMMAND phase1_spsc_alloc_test)
+
+add_executable(phase1_barge_in_bench
+    tests/phase1_barge_in_bench.cpp
+)
+target_link_libraries(phase1_barge_in_bench PRIVATE
+    jarvis_core_lib
+    Catch2::Catch2WithMain
+)
+add_test(NAME phase1_barge_in_bench COMMAND phase1_barge_in_bench)
+
+add_executable(phase1_dual_pipe_roundtrip_test
+    tests/phase1_dual_pipe_roundtrip_test.cpp
+)
+target_link_libraries(phase1_dual_pipe_roundtrip_test PRIVATE
+    jarvis_core_lib
+    Catch2::Catch2WithMain
+)
+add_test(NAME phase1_dual_pipe_roundtrip_test COMMAND phase1_dual_pipe_roundtrip_test)
+
+add_executable(phase2_gpu_guard_test
+    tests/phase2_gpu_guard_test.cpp
+)
+target_link_libraries(phase2_gpu_guard_test PRIVATE
+    jarvis_core_lib
+    Catch2::Catch2WithMain
+)
+add_test(NAME phase2_gpu_guard_test COMMAND phase2_gpu_guard_test)
+
+add_executable(dirty_window_helper WIN32
+    tests/dirty_window_helper.cpp
+)
+
+add_executable(phase3_policy_fuzz_test
+    tests/phase3_policy_fuzz_test.cpp
+)
+target_link_libraries(phase3_policy_fuzz_test PRIVATE
+    jarvis_core_lib
+    Catch2::Catch2WithMain
+)
+add_dependencies(phase3_policy_fuzz_test dirty_window_helper)
+add_test(NAME phase3_policy_fuzz_test COMMAND phase3_policy_fuzz_test)
+
+add_executable(phase5_dxgi_bench
+    tests/phase5_dxgi_bench.cpp
+)
+target_link_libraries(phase5_dxgi_bench PRIVATE
+    jarvis_core_lib
+    Catch2::Catch2WithMain
+)
+add_test(NAME phase5_dxgi_bench COMMAND phase5_dxgi_bench)
+
+set_tests_properties(
+    phase1_spsc_alloc_test
+    phase1_barge_in_bench
+    phase1_dual_pipe_roundtrip_test
+    phase2_gpu_guard_test
+    phase3_policy_fuzz_test
+    phase5_dxgi_bench
+    PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)

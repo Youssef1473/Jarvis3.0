@@ -1,0 +1,24 @@
+{
+  "vad": {
+    "engine": "silero_vad",
+    "model_path": "models/silero_vad.onnx",
+    "sample_rate": 16000,
+    "threshold": 0.5
+  },
+  "wake_words": [
+    {
+      "id": "hey_jarvis",
+      "phrase": "Hey Jarvis",
+      "model_path": "models/hey_jarvis.onnx",
+      "threshold": 0.55,
+      "enabled": true
+    },
+    {
+      "id": "jarvis",
+      "phrase": "Jarvis",
+      "model_path": "models/jarvis.onnx",
+      "threshold": 0.60,
+      "enabled": false
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "tier1_gui_apps": [
+    { "name": "notepad", "executable": "notepad.exe" },
+    { "name": "calculator", "executable": "calc.exe" },
+    { "name": "explorer", "executable": "explorer.exe" },
+    { "name": "edge", "executable": "msedge.exe" }
+  ],
+  "tier2_cli_binaries": {
+    "git.exe": {
+      "allowed_arg_patterns": [
+        "^status(\\s+--short)?$",
+        "^diff(\\s+--stat)?$",
+        "^log\\s+-n\\s+\\d+$",
+        "^branch(\\s+--list)?$"
+      ],
+      "require_confirmation": true
+    },
+    "rg.exe": {
+      "allowed_arg_patterns": [
+        "^-[nli]+\\s+[^;&|><`$(){}\\r\\n]+$"
+      ],
+      "require_confirmation": false
+    }
+  },
+  "tier3_blocked_metacharacters": [
+    "&&", "||", "|", ";", ">", "<", "`", "$(", "\n", "\r"
+  ],
+  "tier3_protected_paths": [
+    "C:\\Windows",
+    "C:\\Windows\\System32",
+    "C:\\Program Files\\WindowsApps"
+  ]
+}

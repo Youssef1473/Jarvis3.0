@@ -1,0 +1,18 @@
+{
+  "blocked_executables": [
+    "1password.exe",
+    "bitwarden.exe",
+    "keepassxc.exe",
+    "lastpass.exe",
+    "mstsc.exe"
+  ],
+  "blocked_window_title_keywords": [
+    "InPrivate",
+    "Incognito",
+    "Private Browsing",
+    "Password",
+    "Vault",
+    "Bank",
+    "Online Banking"
+  ]
+}
