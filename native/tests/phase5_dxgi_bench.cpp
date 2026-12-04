@@ -1,3 +1,4 @@
+#include "jarvis/app_controller.hpp"
 #include "jarvis/audio/spsc_ring_buffer.hpp"
 #include "jarvis/ipc/named_pipe_server.hpp"
 #include "jarvis/ipc/worker_supervisor.hpp"
@@ -19,6 +20,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -81,6 +83,8 @@ TEST_CASE("Phase 5: Single-shot DXGI capture completes under 15 ms and releases 
     jarvis::vision::PrivacyFilter filter;
     jarvis::vision::DxgiCapture capture;
     REQUIRE_FALSE(capture.has_device());
+    REQUIRE(capture.warmup_device());
+    REQUIRE(capture.has_device());
 
     const HDESK desktop_before = ::GetThreadDesktop(::GetCurrentThreadId());
 
@@ -110,6 +114,7 @@ TEST_CASE("Phase 5: Single-shot DXGI capture completes under 15 ms and releases 
     REQUIRE(frame.width > 0);
     REQUIRE(frame.height > 0);
     REQUIRE_FALSE(frame.bgra_pixels.empty());
+    REQUIRE(cold_capture_ms < 15.0);
     REQUIRE(warm_capture_ms < 15.0);
     REQUIRE(::GetThreadDesktop(::GetCurrentThreadId()) == desktop_before);
 
@@ -283,4 +288,127 @@ TEST_CASE("Phase 5: WinrtOcr works across STA init and fresh worker threads conc
 
     REQUIRE(r1.ok);
     REQUIRE(r2.ok);
+}
+
+namespace {
+
+struct ScopedTestWindow {
+    HWND hwnd{nullptr};
+    std::wstring class_name;
+    HINSTANCE hinst{nullptr};
+
+    ScopedTestWindow(const wchar_t* cls, const wchar_t* title, int x, int y, bool focus)
+        : class_name(cls), hinst(::GetModuleHandleW(nullptr)) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = ::DefWindowProcW;
+        wc.hInstance = hinst;
+        wc.lpszClassName = class_name.c_str();
+        ::RegisterClassW(&wc);
+
+        hwnd = ::CreateWindowExW(
+            0,
+            class_name.c_str(),
+            title,
+            WS_OVERLAPPEDWINDOW,
+            x,
+            y,
+            320,
+            240,
+            nullptr,
+            nullptr,
+            hinst,
+            nullptr);
+        if (hwnd != nullptr) {
+            ::ShowWindow(hwnd, focus ? SW_SHOW : SW_SHOWNOACTIVATE);
+            if (focus) {
+                ::SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    ~ScopedTestWindow() {
+        if (hwnd != nullptr) {
+            ::DestroyWindow(hwnd);
+        }
+        ::UnregisterClassW(class_name.c_str(), hinst);
+    }
+
+    ScopedTestWindow(const ScopedTestWindow&) = delete;
+    ScopedTestWindow& operator=(const ScopedTestWindow&) = delete;
+};
+
+void pump_win32_messages() {
+    MSG msg{};
+    while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        ::TranslateMessage(&msg);
+        ::DispatchMessageW(&msg);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("Phase 5: PrivacyFilter::check_visible_windows blocks visible background window while another window is focused",
+          "[phase5][vision][privacy][multiwindow]") {
+    jarvis::vision::PrivacyFilter filter;
+    const std::filesystem::path blocklist =
+        find_repo_file(std::filesystem::path("config") / "privacy_blocklist.json");
+    REQUIRE_FALSE(blocklist.empty());
+    REQUIRE(filter.load_blocklist(blocklist));
+
+    ScopedTestWindow bg_win(
+        L"JarvisTestBgPrivacyCls", L"1Password - Vault", 40, 40, false);
+    ScopedTestWindow fg_win(
+        L"JarvisTestFgPrivacyCls", L"notes.txt - Notepad", 420, 40, true);
+    REQUIRE(bg_win.hwnd != nullptr);
+    REQUIRE(fg_win.hwnd != nullptr);
+    pump_win32_messages();
+
+    REQUIRE(::IsWindowVisible(bg_win.hwnd) != FALSE);
+    REQUIRE(::IsIconic(bg_win.hwnd) == FALSE);
+    REQUIRE(::GetForegroundWindow() != bg_win.hwnd);
+
+    const auto res = filter.check_visible_windows();
+    REQUIRE_FALSE(res.allowed);
+    REQUIRE(res.window_title == "1Password - Vault");
+
+    jarvis::vision::DxgiCapture capture;
+    const auto frame = capture.capture_frame(&filter);
+    REQUIRE_FALSE(frame.ok);
+    REQUIRE(frame.blocked_by_privacy);
+}
+
+TEST_CASE("Phase 5: AppController cleans up pending jarvis_vision_<epoch>.bmp on epoch cancel and shutdown",
+          "[phase5][vision][cleanup]") {
+    jarvis::AppController controller;
+    std::error_code ec;
+    const auto tmp_dir = std::filesystem::temp_directory_path(ec);
+    REQUIRE_FALSE(ec);
+
+    const std::uint64_t epoch1 = controller.active_epoch();
+    const auto bmp1 = tmp_dir / ("jarvis_vision_" + std::to_string(epoch1) + ".bmp");
+    {
+        std::ofstream out(bmp1, std::ios::binary | std::ios::trunc);
+        out << "BM";
+    }
+    REQUIRE(std::filesystem::exists(bmp1));
+    controller.register_vision_bmp_for_test(epoch1, bmp1);
+
+    const std::uint64_t epoch2 = controller.advance_epoch_for_test();
+    REQUIRE(epoch2 > epoch1);
+    const bool bmp1_exists_after_cancel = std::filesystem::exists(bmp1);
+    std::filesystem::remove(bmp1, ec);
+    REQUIRE_FALSE(bmp1_exists_after_cancel);
+
+    const auto bmp2 = tmp_dir / ("jarvis_vision_" + std::to_string(epoch2) + ".bmp");
+    {
+        std::ofstream out(bmp2, std::ios::binary | std::ios::trunc);
+        out << "BM";
+    }
+    REQUIRE(std::filesystem::exists(bmp2));
+    controller.register_vision_bmp_for_test(epoch2, bmp2);
+
+    controller.shutdown();
+    const bool bmp2_exists_after_shutdown = std::filesystem::exists(bmp2);
+    std::filesystem::remove(bmp2, ec);
+    REQUIRE_FALSE(bmp2_exists_after_shutdown);
 }

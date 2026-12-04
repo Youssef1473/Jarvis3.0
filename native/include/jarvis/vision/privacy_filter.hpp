@@ -25,6 +25,7 @@ public:
         std::string_view executable,
         std::string_view window_title) const;
     [[nodiscard]] PrivacyCheckResult check_foreground_window() const;
+    [[nodiscard]] PrivacyCheckResult check_visible_windows() const;
 
 private:
     static std::string to_lower_ascii(std::string_view s);

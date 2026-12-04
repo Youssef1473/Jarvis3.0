@@ -30,6 +30,7 @@ public:
     DxgiCapture(const DxgiCapture&) = delete;
     DxgiCapture& operator=(const DxgiCapture&) = delete;
 
+    [[nodiscard]] bool warmup_device() const noexcept;
     [[nodiscard]] CapturedFrame capture_frame(const PrivacyFilter* privacy_filter = nullptr) const;
     void release_device() noexcept;
     [[nodiscard]] bool has_device() const noexcept;

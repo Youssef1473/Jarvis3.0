@@ -1,4 +1,5 @@
 #include "jarvis/audio/spsc_ring_buffer.hpp"
+#include "jarvis/audio/vad_wakeword.hpp"
 #include "jarvis/ipc/named_pipe_server.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <new>
 #include <numbers>
@@ -225,4 +227,29 @@ TEST_CASE("Linear PCM resampler converts 22050 Hz mono and 48000 Hz stereo to 24
     expect_empty(std::span<const std::int16_t>(sine_22k), 22050, 0, 24000);
     expect_empty(std::span<const std::int16_t>(sine_22k), 22050, 3, 24000);
     expect_empty(std::span<const std::int16_t>(odd_samples), 48000, 2, 24000);
+}
+
+TEST_CASE("Phase 1: VadWakeword reports degraded status when ONNX models are absent",
+          "[phase1][vad][cfg01]") {
+    jarvis::audio::SpscRingBuffer<std::int16_t> capture_ring(4096);
+    jarvis::audio::VadWakeword vad(capture_ring);
+
+    std::filesystem::path wake_words_path;
+    for (const auto& candidate : {
+             std::filesystem::path("config/wake_words.json"),
+             std::filesystem::path("../config/wake_words.json"),
+             std::filesystem::path("../../config/wake_words.json"),
+         }) {
+        if (std::filesystem::exists(candidate)) {
+            wake_words_path = candidate;
+            break;
+        }
+    }
+    REQUIRE_FALSE(wake_words_path.empty());
+    REQUIRE(vad.load_config(wake_words_path));
+
+    const auto st = vad.status();
+    REQUIRE(st.degraded);
+    REQUIRE_FALSE(st.vad_model_loaded);
+    REQUIRE(st.wakeword_models_loaded == 0);
 }

@@ -143,6 +143,16 @@ def test_consolidator_and_profile_sync() -> None:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
+def test_10k_rrf_query_under_50ms() -> None:
+    metrics = bench_10k_rrf_query()
+    assert metrics["p95_ms"] < 50.0, f"10k RRF p95={metrics['p95_ms']:.3f} ms >= 50.0 ms"
+
+
+def test_500_file_unchanged_reindex_under_200ms() -> None:
+    reindex_ms = bench_500_file_unchanged_reindex()
+    assert reindex_ms < 200.0, f"Unchanged 500-file reindex={reindex_ms:.2f} ms >= 200 ms"
+
+
 if __name__ == "__main__":
     rrf = bench_10k_rrf_query()
     reindex_ms = bench_500_file_unchanged_reindex()

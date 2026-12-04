@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 import struct
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -33,20 +35,30 @@ class PiperCpuTts:
         self._model_path = model_path
         self.sample_rate = sample_rate
         self._voice: Any = None
+        self._load_lock = threading.Lock()
+        self._load_attempted: bool = False
 
     def _try_load_voice(self) -> Any:
-        if self._voice is not None:
+        if self._voice is not None or self._load_attempted:
             return self._voice
-        if self._model_path is None or not self._model_path.exists():
-            return None
-        try:
-            from piper.voice import PiperVoice  # type: ignore[import-not-found]
+        with self._load_lock:
+            if self._voice is not None or self._load_attempted:
+                return self._voice
+            if self._model_path is None or not self._model_path.exists():
+                self._load_attempted = True
+                return None
+            try:
+                from piper.voice import PiperVoice  # type: ignore[import-not-found]
 
-            self._voice = PiperVoice.load(str(self._model_path))
-            self.sample_rate = int(self._voice.config.sample_rate)
-            return self._voice
-        except ImportError:
-            return None
+                voice = PiperVoice.load(str(self._model_path))
+                # Publish sample_rate before _voice/_load_attempted for lock-free fast-path readers.
+                self.sample_rate = int(voice.config.sample_rate)
+                self._voice = voice
+                self._load_attempted = True
+                return self._voice
+            except ImportError:
+                self._load_attempted = True
+                return None
 
     def synthesize_pcm(self, text: str) -> bytes:
         spoken = sanitize_text_for_speech(text)
@@ -85,7 +97,7 @@ async def stream_tts_chunks(
     async for chunk in chunks:
         if active_epoch_fn() != epoch_id:
             break
-        pcm = tts.synthesize_pcm(chunk)
+        pcm = await asyncio.to_thread(tts.synthesize_pcm, chunk)
         if not pcm or active_epoch_fn() != epoch_id:
             break
         for offset in range(0, len(pcm), max_frame_bytes):

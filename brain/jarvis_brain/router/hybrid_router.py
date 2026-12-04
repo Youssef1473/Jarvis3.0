@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Protocol
@@ -19,7 +21,7 @@ LOCAL_SYSTEM_PROMPT = (
 
 
 class OllamaBackend(Protocol):
-    async def unload(self) -> bool: ...
+    async def unload(self, timeout_s: float = 2.0) -> bool: ...
     def stream_chat(self, prompt: str, system_prompt: str) -> AsyncIterator[str]: ...
 
 
@@ -53,6 +55,29 @@ class HybridRouter:
         self._gemini = gemini
         self._vlm_swapper = vlm_swapper
         self.gpu_guard_mode: str = "local_ready"
+        self._unload_tasks: set[asyncio.Task[None]] = set()
+
+    async def _unload_local_models(self) -> None:
+        coros: list[object] = []
+
+        async def _unload_ollama() -> None:
+            sig = inspect.signature(self._ollama.unload)
+            if "timeout_s" in sig.parameters:
+                await asyncio.wait_for(self._ollama.unload(timeout_s=2.0), timeout=2.0)
+            else:
+                await asyncio.wait_for(self._ollama.unload(), timeout=2.0)
+
+        coros.append(_unload_ollama())
+
+        if self._vlm_swapper is not None and hasattr(self._vlm_swapper, "unload_vlm"):
+            unload_vlm = getattr(self._vlm_swapper, "unload_vlm")
+
+            async def _unload_vlm() -> None:
+                await asyncio.wait_for(unload_vlm(), timeout=2.0)
+
+            coros.append(_unload_vlm())
+
+        await asyncio.gather(*coros, return_exceptions=True)  # type: ignore[arg-type]
 
     async def set_gpu_guard_mode(self, mode: str) -> None:
         self.gpu_guard_mode = mode
@@ -61,7 +86,15 @@ class HybridRouter:
         if self._vlm_swapper is not None:
             self._vlm_swapper.set_gpu_guard_mode(mode)
         if mode != "local_ready":
-            await self._ollama.unload()
+            if hasattr(self._ollama, "cancel_active_tasks"):
+                self._ollama.cancel_active_tasks()
+            if self._vlm_swapper is not None and hasattr(
+                self._vlm_swapper, "cancel_active_tasks"
+            ):
+                getattr(self._vlm_swapper, "cancel_active_tasks")()
+            task = asyncio.create_task(self._unload_local_models())
+            self._unload_tasks.add(task)
+            task.add_done_callback(self._unload_tasks.discard)
 
     def decide(self, utterance: str, prefer_local: bool = True) -> RouteDecision:
         cmd = self._trie.match(utterance)
@@ -93,6 +126,16 @@ class HybridRouter:
             else:
                 async for token in self._ollama.stream_chat(utterance, LOCAL_SYSTEM_PROMPT):
                     yield token
+            return
+
+        sig = inspect.signature(self._gemini.stream_generate)
+        if "history" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            async for token in self._gemini.stream_generate(
+                utterance, TERSE_SYSTEM_PROMPT, history=history  # type: ignore[call-arg]
+            ):
+                yield token
             return
 
         async for token in self._gemini.stream_generate(utterance, TERSE_SYSTEM_PROMPT):

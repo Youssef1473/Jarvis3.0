@@ -39,6 +39,7 @@ public:
     [[nodiscard]] std::uint64_t advance_epoch() noexcept;
 
     [[nodiscard]] std::uint64_t active_epoch() const noexcept;
+    [[nodiscard]] const std::atomic<std::uint64_t>& active_epoch_atomic() const noexcept;
     [[nodiscard]] bool is_listening() const noexcept;
 
 private:

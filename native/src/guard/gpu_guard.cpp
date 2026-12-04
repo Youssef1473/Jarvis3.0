@@ -117,6 +117,11 @@ void GpuGuard::evaluate_cooldown(Clock::time_point now) {
     }
 }
 
+void GpuGuard::set_cooldown_duration(std::chrono::milliseconds cooldown_duration) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    cooldown_duration_ = cooldown_duration;
+}
+
 GpuGuardState GpuGuard::state() const noexcept {
     return state_.load(std::memory_order_acquire);
 }

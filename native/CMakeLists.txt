@@ -9,6 +9,69 @@ set(CMAKE_AUTORCC ON)
 find_package(Qt6 6.7 REQUIRED COMPONENTS Core Gui Widgets)
 qt_standard_project_setup()
 
+option(JARVIS_FETCH_ONNXRUNTIME "Download prebuilt ONNX Runtime if not found locally" OFF)
+set(ONNXRUNTIME_ROOT "" CACHE PATH "Path to prebuilt ONNX Runtime root (include/ and lib/)")
+if(NOT ONNXRUNTIME_ROOT AND DEFINED ENV{ONNXRUNTIME_ROOT})
+    set(ONNXRUNTIME_ROOT "$ENV{ONNXRUNTIME_ROOT}")
+endif()
+
+set(JARVIS_ORT_FOUND FALSE)
+set(JARVIS_ORT_TARGET "")
+set(JARVIS_ORT_INCLUDE_DIR "")
+set(JARVIS_ORT_LIB "")
+set(JARVIS_ORT_DLL "")
+
+if(ONNXRUNTIME_ROOT AND EXISTS "${ONNXRUNTIME_ROOT}/include/onnxruntime_cxx_api.h")
+    find_library(JARVIS_ORT_LIB
+        NAMES onnxruntime
+        PATHS "${ONNXRUNTIME_ROOT}/lib" "${ONNXRUNTIME_ROOT}/lib64"
+        NO_DEFAULT_PATH
+    )
+    if(JARVIS_ORT_LIB)
+        set(JARVIS_ORT_FOUND TRUE)
+        set(JARVIS_ORT_INCLUDE_DIR "${ONNXRUNTIME_ROOT}/include")
+        if(EXISTS "${ONNXRUNTIME_ROOT}/lib/onnxruntime.dll")
+            set(JARVIS_ORT_DLL "${ONNXRUNTIME_ROOT}/lib/onnxruntime.dll")
+        elseif(EXISTS "${ONNXRUNTIME_ROOT}/bin/onnxruntime.dll")
+            set(JARVIS_ORT_DLL "${ONNXRUNTIME_ROOT}/bin/onnxruntime.dll")
+        endif()
+    endif()
+endif()
+
+if(NOT JARVIS_ORT_FOUND)
+    if(MSVC AND DEFINED onnxruntime_DIR AND onnxruntime_DIR MATCHES "msys64|mingw|ucrt64|clang64")
+        unset(onnxruntime_DIR CACHE)
+    endif()
+    find_package(onnxruntime CONFIG QUIET)
+    if(MSVC AND DEFINED onnxruntime_DIR AND onnxruntime_DIR MATCHES "msys64|mingw|ucrt64|clang64")
+        message(STATUS "Ignoring incompatible MSYS2/MinGW onnxruntime at ${onnxruntime_DIR} for MSVC build")
+    elseif(TARGET onnxruntime::onnxruntime)
+        set(JARVIS_ORT_FOUND TRUE)
+        set(JARVIS_ORT_TARGET onnxruntime::onnxruntime)
+    elseif(TARGET onnxruntime)
+        set(JARVIS_ORT_FOUND TRUE)
+        set(JARVIS_ORT_TARGET onnxruntime)
+    endif()
+endif()
+
+if(NOT JARVIS_ORT_FOUND AND JARVIS_FETCH_ONNXRUNTIME)
+    FetchContent_Declare(
+        onnxruntime_prebuilt
+        URL https://github.com/microsoft/onnxruntime/releases/download/v1.19.2/onnxruntime-win-x64-1.19.2.zip
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(onnxruntime_prebuilt)
+    if(EXISTS "${onnxruntime_prebuilt_SOURCE_DIR}/include/onnxruntime_cxx_api.h" AND
+       EXISTS "${onnxruntime_prebuilt_SOURCE_DIR}/lib/onnxruntime.lib")
+        set(JARVIS_ORT_FOUND TRUE)
+        set(JARVIS_ORT_INCLUDE_DIR "${onnxruntime_prebuilt_SOURCE_DIR}/include")
+        set(JARVIS_ORT_LIB "${onnxruntime_prebuilt_SOURCE_DIR}/lib/onnxruntime.lib")
+        if(EXISTS "${onnxruntime_prebuilt_SOURCE_DIR}/lib/onnxruntime.dll")
+            set(JARVIS_ORT_DLL "${onnxruntime_prebuilt_SOURCE_DIR}/lib/onnxruntime.dll")
+        endif()
+    endif()
+endif()
+
 FetchContent_Declare(
     nlohmann_json
     GIT_REPOSITORY https://github.com/nlohmann/json.git
@@ -64,6 +127,19 @@ target_include_directories(jarvis_core_lib PUBLIC
 )
 target_compile_features(jarvis_core_lib PUBLIC cxx_std_20)
 target_compile_definitions(jarvis_core_lib PUBLIC QT_NO_KEYWORDS NOMINMAX)
+if(JARVIS_ORT_FOUND)
+    target_compile_definitions(jarvis_core_lib PUBLIC JARVIS_ONNXRUNTIME_ENABLED=1)
+    if(JARVIS_ORT_TARGET)
+        target_link_libraries(jarvis_core_lib PUBLIC ${JARVIS_ORT_TARGET})
+    else()
+        target_include_directories(jarvis_core_lib PUBLIC "${JARVIS_ORT_INCLUDE_DIR}")
+        target_link_libraries(jarvis_core_lib PUBLIC "${JARVIS_ORT_LIB}")
+    endif()
+    message(STATUS "ONNX Runtime enabled for VadWakeword")
+else()
+    target_compile_definitions(jarvis_core_lib PUBLIC JARVIS_ONNXRUNTIME_ENABLED=0)
+    message(STATUS "ONNX Runtime not found; VadWakeword will use degraded energy-gate fallback (set -DONNXRUNTIME_ROOT=... or -DJARVIS_FETCH_ONNXRUNTIME=ON)")
+endif()
 if(MSVC)
     target_compile_options(jarvis_core_lib PUBLIC /await:strict)
 endif()
@@ -79,6 +155,8 @@ target_link_libraries(jarvis_core_lib PUBLIC
     user32
     d3d11
     dxgi
+    dwmapi
+    pdh
     wbemuuid
     windowsapp
     ws2_32
@@ -105,6 +183,14 @@ add_custom_command(TARGET jarvis_core POST_BUILD
         $<TARGET_FILE_DIR:jarvis_core>/platforms
     COMMENT "Deploying minimal Qt6 runtime DLLs and qwindows plugin"
 )
+if(JARVIS_ORT_DLL AND EXISTS "${JARVIS_ORT_DLL}")
+    add_custom_command(TARGET jarvis_core POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${JARVIS_ORT_DLL}"
+            $<TARGET_FILE_DIR:jarvis_core>
+        COMMENT "Deploying onnxruntime.dll"
+    )
+endif()
 
 add_executable(phase1_spsc_alloc_test
     tests/phase1_spsc_alloc_test.cpp
@@ -165,6 +251,15 @@ target_link_libraries(phase5_dxgi_bench PRIVATE
 )
 add_test(NAME phase5_dxgi_bench COMMAND phase5_dxgi_bench)
 
+add_executable(phase5_ui_test
+    tests/phase5_ui_test.cpp
+)
+target_link_libraries(phase5_ui_test PRIVATE
+    jarvis_core_lib
+    Catch2::Catch2WithMain
+)
+add_test(NAME phase5_ui_test COMMAND phase5_ui_test)
+
 set_tests_properties(
     phase1_spsc_alloc_test
     phase1_barge_in_bench
@@ -172,5 +267,6 @@ set_tests_properties(
     phase2_gpu_guard_test
     phase3_policy_fuzz_test
     phase5_dxgi_bench
+    phase5_ui_test
     PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )

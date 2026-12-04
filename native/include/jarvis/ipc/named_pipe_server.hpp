@@ -49,6 +49,8 @@ public:
 
     [[nodiscard]] bool start();
     void stop();
+    void bind_epoch_source(const std::atomic<std::uint64_t>* epoch_source) noexcept;
+    [[nodiscard]] std::uint64_t current_epoch() const noexcept;
 
     [[nodiscard]] bool send_control(std::string_view json_utf8);
     [[nodiscard]] bool send_cancel(std::uint64_t epoch_id);
@@ -62,6 +64,7 @@ public:
     [[nodiscard]] bool is_audio_connected() const noexcept;
     [[nodiscard]] std::uint64_t dropped_stale_ctrl() const noexcept;
     [[nodiscard]] std::uint64_t dropped_stale_audio() const noexcept;
+    [[nodiscard]] std::uint64_t dropped_write_frames() const noexcept;
 
 private:
     enum class IoDirection : std::uint8_t { Read, Write };
@@ -83,7 +86,8 @@ private:
 
     [[nodiscard]] bool enqueue_write(PipeChannel& ch, const std::uint8_t* data, std::size_t len);
 
-    const std::atomic<std::uint64_t>& active_epoch_;
+    std::atomic<std::uint64_t> fallback_epoch_{1};
+    std::atomic<const std::atomic<std::uint64_t>*> epoch_source_{&fallback_epoch_};
     audio::SpscRingBuffer<std::int16_t>& playback_ring_;
     CtrlMessageCallback on_ctrl_message_;
     AudioArrivedCallback on_audio_arrived_;
@@ -97,6 +101,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> dropped_stale_ctrl_{0};
     std::atomic<std::uint64_t> dropped_stale_audio_{0};
+    std::atomic<std::uint64_t> dropped_write_frames_{0};
 };
 
 }  // namespace jarvis::ipc

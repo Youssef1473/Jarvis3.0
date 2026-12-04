@@ -7,6 +7,8 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
+from jarvis_brain.memory.sqlite_store import get_connection_lock
+
 _GENERIC_WRITE = 0x40000000
 _CREATE_ALWAYS = 2
 _FILE_ATTRIBUTE_NORMAL = 0x80
@@ -85,11 +87,12 @@ def sync_facts_to_markdown(
     conn: sqlite3.Connection,
     md_path: Path | str = Path("data/user_profile.md"),
 ) -> None:
-    rows = conn.execute(
-        "SELECT fact_key, fact_value FROM profile_facts ORDER BY fact_key"
-    ).fetchall()
-    facts = [(str(r["fact_key"]), str(r["fact_value"])) for r in rows]
-    atomic_write_win32(md_path, render_profile_markdown(facts))
+    with get_connection_lock(conn):
+        rows = conn.execute(
+            "SELECT fact_key, fact_value FROM profile_facts ORDER BY fact_key"
+        ).fetchall()
+        facts = [(str(r["fact_key"]), str(r["fact_value"])) for r in rows]
+        atomic_write_win32(md_path, render_profile_markdown(facts))
 
 
 def sync_markdown_to_sqlite(
@@ -97,25 +100,26 @@ def sync_markdown_to_sqlite(
     md_path: Path | str = Path("data/user_profile.md"),
 ) -> int:
     path = Path(md_path)
-    if not path.exists():
-        return 0
+    with get_connection_lock(conn):
+        if not path.exists():
+            return 0
 
-    text = path.read_text(encoding="utf-8")
-    now_iso = datetime.now(UTC).isoformat()
-    parsed: dict[str, str] = {}
-    for line in text.splitlines():
-        m = _FACT_LINE_RE.match(line)
-        if m is not None:
-            parsed[m.group(1).strip()] = m.group(2).strip()
+        text = path.read_text(encoding="utf-8")
+        now_iso = datetime.now(UTC).isoformat()
+        parsed: dict[str, str] = {}
+        for line in text.splitlines():
+            m = _FACT_LINE_RE.match(line)
+            if m is not None:
+                parsed[m.group(1).strip()] = m.group(2).strip()
 
-    conn.execute("DELETE FROM profile_facts")
-    for key, val in parsed.items():
-        conn.execute(
-            """
-            INSERT INTO profile_facts(fact_key, fact_value, updated_at)
-            VALUES (?, ?, ?)
-            """,
-            (key, val, now_iso),
-        )
-    conn.commit()
-    return len(parsed)
+        conn.execute("DELETE FROM profile_facts")
+        for key, val in parsed.items():
+            conn.execute(
+                """
+                INSERT INTO profile_facts(fact_key, fact_value, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (key, val, now_iso),
+            )
+        conn.commit()
+        return len(parsed)

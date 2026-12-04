@@ -128,7 +128,7 @@ NamedPipeServer::NamedPipeServer(
     CtrlMessageCallback on_ctrl_message,
     AudioArrivedCallback on_audio_arrived,
     std::uint32_t playback_sample_rate) noexcept
-    : active_epoch_(active_epoch),
+    : epoch_source_(&active_epoch),
       playback_ring_(playback_ring),
       on_ctrl_message_(std::move(on_ctrl_message)),
       on_audio_arrived_(std::move(on_audio_arrived)),
@@ -191,22 +191,17 @@ bool NamedPipeServer::start() {
 }
 
 void NamedPipeServer::stop() {
+    running_.store(false, std::memory_order_release);
     if (iocp_ != nullptr) {
         ::PostQueuedCompletionStatus(iocp_, 0, kShutdownKey, nullptr);
     }
     if (io_thread_.joinable()) {
         io_thread_.join();
     }
-    running_.store(false, std::memory_order_release);
 
     for (PipeChannel* ch : {ctrl_ch_.get(), audio_ch_.get()}) {
         if (ch != nullptr) {
-            if (ch->handle != INVALID_HANDLE_VALUE) {
-                ::CancelIoEx(ch->handle, nullptr);
-                ::CloseHandle(ch->handle);
-                ch->handle = INVALID_HANDLE_VALUE;
-            }
-            std::lock_guard<std::mutex> lock(ch->write_mu);
+            std::scoped_lock<std::mutex> lock(ch->write_mu);
             ch->connected.store(false, std::memory_order_release);
             ch->read_in_flight = false;
             ch->reconnect_pending = false;
@@ -214,6 +209,11 @@ void NamedPipeServer::stop() {
             ch->write_head = 0;
             ch->write_tail = 0;
             ch->write_count = 0;
+            if (ch->handle != INVALID_HANDLE_VALUE) {
+                ::CancelIoEx(ch->handle, nullptr);
+                ::CloseHandle(ch->handle);
+                ch->handle = INVALID_HANDLE_VALUE;
+            }
         }
     }
 
@@ -221,6 +221,19 @@ void NamedPipeServer::stop() {
         ::CloseHandle(iocp_);
         iocp_ = nullptr;
     }
+}
+
+void NamedPipeServer::bind_epoch_source(
+    const std::atomic<std::uint64_t>* epoch_source) noexcept {
+    epoch_source_.store(
+        epoch_source != nullptr ? epoch_source : &fallback_epoch_,
+        std::memory_order_release);
+}
+
+std::uint64_t NamedPipeServer::current_epoch() const noexcept {
+    const auto* src = epoch_source_.load(std::memory_order_acquire);
+    return src != nullptr ? src->load(std::memory_order_acquire)
+                          : fallback_epoch_.load(std::memory_order_acquire);
 }
 
 bool NamedPipeServer::create_pipe_instance(PipeChannel& ch, const wchar_t* name, ULONG_PTR key) {
@@ -311,7 +324,9 @@ void NamedPipeServer::reconnect_pipe(PipeChannel& ch) {
     bool start_connect_now = false;
     {
         std::lock_guard<std::mutex> lock(ch.write_mu);
-        if (ch.reconnect_pending) {
+        if (!running_.load(std::memory_order_acquire) ||
+            ch.handle == INVALID_HANDLE_VALUE ||
+            ch.reconnect_pending) {
             return;
         }
         ch.connected.store(false, std::memory_order_release);
@@ -349,7 +364,11 @@ void NamedPipeServer::iocp_thread_proc() {
         PipeChannel* ch = (key == kCtrlKey) ? ctrl_ch_.get()
                         : (key == kAudioKey) ? audio_ch_.get()
                                              : nullptr;
-        if (ch == nullptr || ov == nullptr) {
+        if (ch == nullptr) {
+            continue;
+        }
+        if (ov == nullptr) {
+            reconnect_pipe(*ch);
             continue;
         }
 
@@ -459,7 +478,7 @@ void NamedPipeServer::handle_ctrl_read(PipeChannel& ch, DWORD bytes_transferred)
             // Turn-scoped messages must carry matching epoch_id.
             const bool has_epoch = doc.contains("epoch_id") && doc["epoch_id"].is_number_unsigned();
             const std::uint64_t msg_epoch = has_epoch ? doc["epoch_id"].get<std::uint64_t>() : 0;
-            if (!has_epoch || msg_epoch != active_epoch_.load(std::memory_order_acquire)) {
+            if (!has_epoch || msg_epoch != current_epoch()) {
                 dropped_stale_ctrl_.fetch_add(1, std::memory_order_release);
             } else if (on_ctrl_message_) {
                 on_ctrl_message_(json_view);
@@ -492,7 +511,7 @@ void NamedPipeServer::handle_audio_read(PipeChannel& ch, DWORD bytes_transferred
     }
 
     // Stale-Epoch Drop Law: O(1) discard without touching playback_ring_ or UI state.
-    if (ch.pending_audio_header.epoch_id != active_epoch_.load(std::memory_order_acquire)) {
+    if (ch.pending_audio_header.epoch_id != current_epoch()) {
         dropped_stale_audio_.fetch_add(1, std::memory_order_release);
     } else {
         const std::size_t sample_count = ch.read_ctx.expected_bytes / sizeof(std::int16_t);
@@ -580,13 +599,18 @@ bool NamedPipeServer::start_next_write_locked(PipeChannel& ch) {
 }
 
 bool NamedPipeServer::enqueue_write(PipeChannel& ch, const std::uint8_t* data, std::size_t len) {
-    if (!ch.connected.load(std::memory_order_acquire) || len == 0 ||
+    if (!running_.load(std::memory_order_acquire) ||
+        !ch.connected.load(std::memory_order_acquire) ||
+        len == 0 ||
         len > ch.write_ctx.buffer.size()) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(ch.write_mu);
-    if (!ch.connected.load(std::memory_order_acquire) || ch.reconnect_pending) {
+    if (!running_.load(std::memory_order_acquire) ||
+        !ch.connected.load(std::memory_order_acquire) ||
+        ch.reconnect_pending ||
+        ch.handle == INVALID_HANDLE_VALUE) {
         return false;
     }
 
@@ -606,12 +630,22 @@ bool NamedPipeServer::enqueue_write(PipeChannel& ch, const std::uint8_t* data, s
                 &ch.write_ctx.ov) &&
             ::GetLastError() != ERROR_IO_PENDING) {
             ch.write_ctx.in_flight = false;
+            ch.connected.store(false, std::memory_order_release);
+            ++ch.generation;
+            ch.write_head = 0;
+            ch.write_tail = 0;
+            ch.write_count = 0;
+            if (running_.load(std::memory_order_acquire) && iocp_ != nullptr) {
+                const ULONG_PTR key = (ch.kind == PipeKind::Ctrl) ? kCtrlKey : kAudioKey;
+                ::PostQueuedCompletionStatus(iocp_, 0, key, nullptr);
+            }
             return false;
         }
         return true;
     }
 
     if (ch.write_count >= kWriteQueueSlots) {
+        dropped_write_frames_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
@@ -681,6 +715,10 @@ std::uint64_t NamedPipeServer::dropped_stale_ctrl() const noexcept {
 
 std::uint64_t NamedPipeServer::dropped_stale_audio() const noexcept {
     return dropped_stale_audio_.load(std::memory_order_acquire);
+}
+
+std::uint64_t NamedPipeServer::dropped_write_frames() const noexcept {
+    return dropped_write_frames_.load(std::memory_order_acquire);
 }
 
 }  // namespace jarvis::ipc

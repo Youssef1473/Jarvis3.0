@@ -529,3 +529,89 @@ def test_worker_aclose_closes_resources_when_caller_task_is_cancelled(
             owned_worker._conn.execute("SELECT 1")
 
     run_sandboxed_async(_scenario())
+
+
+def test_speech_end_waits_for_trailing_audio_frames(
+    tmp_path: Path,
+    run_sandboxed_async: Callable[[Coroutine[Any, Any, Any]], Any],
+) -> None:
+    async def _scenario() -> None:
+        db_conn = open_jarvis_db(tmp_path / "jarvis.db")
+        transport = _FakeTransport()
+        stt = _FakeStt(text="what time is it")
+        tts = _FakeTts()
+        router = HybridRouter(
+            trie=FastCommandTrie(),
+            ollama=_FailingOllama(),
+            gemini=_StubGemini(),
+        )
+        worker = JarvisBrainWorker(
+            transport=transport,
+            db_conn=db_conn,
+            stt=stt,  # type: ignore[arg-type]
+            router=router,
+            tts=tts,  # type: ignore[arg-type]
+            profile_path=tmp_path / "user_profile.md",
+        )
+        try:
+            async with asyncio.TaskGroup() as tg:
+                ctrl_task = tg.create_task(worker.handle_ctrl_loop())
+                audio_task = tg.create_task(worker.handle_audio_loop())
+                try:
+                    await transport.ctrl_inbox.put(
+                        {"type": "speech_start", "epoch_id": 10, "trigger": "jarvis"}
+                    )
+                    chunk = b"\x04\x00" * 256  # 512 bytes
+                    assert len(chunk) == 512
+                    hdr = AudioFrameHeader(
+                        epoch_id=10,
+                        sample_rate=16000,
+                        channels=1,
+                        payload_bytes=len(chunk),
+                    )
+                    await transport.audio_inbox.put((hdr, chunk))
+                    while not transport.audio_inbox.empty():
+                        await asyncio.sleep(0.002)
+                    await asyncio.sleep(0.005)
+
+                    # speech_end arrives with expected_bytes=1024 BEFORE the trailing 512-byte chunk.
+                    await transport.ctrl_inbox.put(
+                        {
+                            "type": "speech_end",
+                            "epoch_id": 10,
+                            "reason": "reset",
+                            "expected_bytes": 1024,
+                        }
+                    )
+                    await asyncio.sleep(0.01)
+                    await transport.audio_inbox.put((hdr, chunk))
+
+                    for _ in range(50):
+                        if stt.calls == 1 and worker.is_idle and any(
+                            m.get("speaker") == "Jarvis" and m.get("epoch_id") == 10
+                            for m in transport.sent_ctrl
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                finally:
+                    ctrl_task.cancel()
+                    audio_task.cancel()
+                    if (
+                        worker._active_turn_task is not None
+                        and not worker._active_turn_task.done()
+                    ):
+                        worker._active_turn_task.cancel()
+                        await asyncio.sleep(0)
+                        ctrl_task.cancel()
+                        audio_task.cancel()
+
+            assert stt.calls == 1
+            assert len(stt.pcms) == 1
+            assert len(stt.pcms[0]) == 1024
+            assert 10 not in worker._utterance_buffers
+            assert getattr(worker, "_audio_arrived_events", {}).get(10) is None
+        finally:
+            db_conn.close()
+
+    run_sandboxed_async(_scenario())
+

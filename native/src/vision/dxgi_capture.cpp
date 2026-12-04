@@ -51,6 +51,8 @@ struct DxgiCapture::Impl {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGIOutput1> output1;
+    ComPtr<ID3D11Texture2D> staging_tex;
+    D3D11_TEXTURE2D_DESC staging_desc{};
     std::string init_error;
 
     bool ensure_device() {
@@ -130,6 +132,8 @@ struct DxgiCapture::Impl {
     }
 
     void reset_device() noexcept {
+        staging_tex.Reset();
+        staging_desc = {};
         output1.Reset();
         context.Reset();
         device.Reset();
@@ -148,6 +152,14 @@ void DxgiCapture::release_device() noexcept {
     impl_->reset_device();
 }
 
+bool DxgiCapture::warmup_device() const noexcept {
+    if (!impl_) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->ensure_device();
+}
+
 bool DxgiCapture::has_device() const noexcept {
     if (!impl_) {
         return false;
@@ -160,7 +172,7 @@ CapturedFrame DxgiCapture::capture_frame(const PrivacyFilter* privacy_filter) co
     CapturedFrame result{};
 
     if (privacy_filter != nullptr) {
-        const PrivacyCheckResult privacy = privacy_filter->check_foreground_window();
+        const PrivacyCheckResult privacy = privacy_filter->check_visible_windows();
         if (!privacy.allowed) {
             result.blocked_by_privacy = true;
             result.error = privacy.reason;
@@ -195,6 +207,10 @@ CapturedFrame DxgiCapture::capture_frame(const PrivacyFilter* privacy_filter) co
     DXGI_OUTDUPL_FRAME_INFO frame_info{};
     ComPtr<IDXGIResource> desktop_resource;
     hr = duplication->AcquireNextFrame(100, &frame_info, &desktop_resource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        desktop_resource.Reset();
+        hr = duplication->AcquireNextFrame(100, &frame_info, &desktop_resource);
+    }
     if (FAILED(hr) || !desktop_resource) {
         result.error = "AcquireNextFrame failed";
         return result;
@@ -203,6 +219,11 @@ CapturedFrame DxgiCapture::capture_frame(const PrivacyFilter* privacy_filter) co
     DXGI_OUTDUPL_DESC dupl_desc{};
     duplication->GetDesc(&dupl_desc);
     if (dupl_desc.DesktopImageInSystemMemory != FALSE) {
+        if (dupl_desc.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+            (void)duplication->ReleaseFrame();
+            result.error = "Unsupported desktop pixel format (expected DXGI_FORMAT_B8G8R8A8_UNORM)";
+            return result;
+        }
         DXGI_MAPPED_RECT mapped_desktop{};
         hr = duplication->MapDesktopSurface(&mapped_desktop);
         if (SUCCEEDED(hr) && mapped_desktop.pBits != nullptr &&
@@ -241,22 +262,34 @@ CapturedFrame DxgiCapture::capture_frame(const PrivacyFilter* privacy_filter) co
 
     D3D11_TEXTURE2D_DESC desc{};
     desktop_tex->GetDesc(&desc);
-
-    D3D11_TEXTURE2D_DESC staging_desc = desc;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.BindFlags = 0;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    staging_desc.MiscFlags = 0;
-
-    ComPtr<ID3D11Texture2D> staging_tex;
-    hr = impl_->device->CreateTexture2D(&staging_desc, nullptr, &staging_tex);
-    if (FAILED(hr) || !staging_tex) {
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
         (void)duplication->ReleaseFrame();
-        result.error = "CreateTexture2D staging failed";
+        result.error = "Unsupported desktop pixel format (expected DXGI_FORMAT_B8G8R8A8_UNORM)";
         return result;
     }
 
-    impl_->context->CopyResource(staging_tex.Get(), desktop_tex.Get());
+    if (!impl_->staging_tex ||
+        impl_->staging_desc.Width != desc.Width ||
+        impl_->staging_desc.Height != desc.Height ||
+        impl_->staging_desc.Format != desc.Format) {
+        D3D11_TEXTURE2D_DESC next_staging_desc = desc;
+        next_staging_desc.Usage = D3D11_USAGE_STAGING;
+        next_staging_desc.BindFlags = 0;
+        next_staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        next_staging_desc.MiscFlags = 0;
+
+        ComPtr<ID3D11Texture2D> next_staging_tex;
+        hr = impl_->device->CreateTexture2D(&next_staging_desc, nullptr, &next_staging_tex);
+        if (FAILED(hr) || !next_staging_tex) {
+            (void)duplication->ReleaseFrame();
+            result.error = "CreateTexture2D staging failed";
+            return result;
+        }
+        impl_->staging_tex = std::move(next_staging_tex);
+        impl_->staging_desc = next_staging_desc;
+    }
+
+    impl_->context->CopyResource(impl_->staging_tex.Get(), desktop_tex.Get());
     impl_->context->Flush();
     (void)duplication->ReleaseFrame();
     desktop_tex.Reset();
@@ -271,7 +304,7 @@ CapturedFrame DxgiCapture::capture_frame(const PrivacyFilter* privacy_filter) co
     result.bgra_pixels.resize(total_bytes);
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    hr = impl_->context->Map(staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    hr = impl_->context->Map(impl_->staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
     if (FAILED(hr) || mapped.pData == nullptr) {
         result.bgra_pixels.clear();
         result.error = "Map staging texture failed";
@@ -290,7 +323,7 @@ CapturedFrame DxgiCapture::capture_frame(const PrivacyFilter* privacy_filter) co
         }
     }
 
-    impl_->context->Unmap(staging_tex.Get(), 0);
+    impl_->context->Unmap(impl_->staging_tex.Get(), 0);
     result.ok = true;
     return result;
 }

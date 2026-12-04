@@ -12,6 +12,11 @@
 #include <unordered_set>
 #include <vector>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 namespace jarvis::security {
 
 enum class ActionTier {
@@ -43,6 +48,17 @@ struct PolicyDecision {
     std::string reason;
 };
 
+struct PinnedPid {
+    std::uint32_t pid{0};
+    FILETIME creation_time{};
+    std::string expected_exe_name;
+};
+
+struct PendingAction {
+    ActionRequest request;
+    std::vector<PinnedPid> pinned_pids;
+};
+
 /// 3-Tier OS action policy validator with static shell-metacharacter,
 /// path-traversal, and Win32-canonicalized protected-directory rejection.
 class PolicyEngine {
@@ -63,6 +79,17 @@ public:
     [[nodiscard]] bool load_allowlist(const std::filesystem::path& allowlist_json);
     [[nodiscard]] PolicyDecision evaluate(const ActionRequest& request);
 
+    /// Issues a single-use Tier-2 force-close confirmation pinned to exact lingering PIDs
+    /// (with GetProcessTimes creation timestamps) after graceful WM_CLOSE + 2.5s wait fails.
+    [[nodiscard]] PolicyDecision issue_force_kill_confirmation(
+        const ActionRequest& request,
+        std::vector<PinnedPid> pinned_pids);
+
+    /// Single-use Tier-2 confirmation lookup & consumption (includes pinned PIDs for CloseApp).
+    [[nodiscard]] std::optional<PendingAction> consume_pending_action(
+        const std::string& action_id,
+        bool approved);
+
     /// Single-use Tier-2 confirmation lookup & consumption.
     [[nodiscard]] std::optional<ActionRequest> consume_confirmation(
         const std::string& action_id,
@@ -73,40 +100,38 @@ public:
         std::string_view path_or_exe,
         bool include_program_files = false) const;
     [[nodiscard]] bool has_path_traversal(std::string_view input) const noexcept;
+    [[nodiscard]] static bool is_bare_filename(std::string_view executable) noexcept;
+    [[nodiscard]] static std::optional<std::wstring> canonicalize_path_lower(
+        std::wstring_view path);
 
 private:
     struct CliRule {
         std::vector<std::regex> allowed_arg_patterns;
         bool require_confirmation{true};
+        bool allow_no_args_only{false};
     };
 
     static std::string to_lower_ascii(std::string_view s);
     static std::string basename_lower(std::string_view path);
-    static std::string canonicalize_path_lower(std::string_view path);
     static std::string join_argv(const std::vector<std::string>& argv);
     static std::string generate_uuid_v4();
+    void init_default_protected_prefixes();
+    [[nodiscard]] static bool is_critical_os_process(std::string_view exe_lower) noexcept;
+    [[nodiscard]] std::optional<std::string> validate_close_app_request(
+        const ActionRequest& request,
+        std::string& out_exe_lower) const;
     PolicyDecision finish_decision(const ActionRequest& request, PolicyDecision decision);
 
     ConfirmCardCallback on_confirm_card_;
     AuditCallback on_audit_;
     std::unordered_set<std::string> tier1_apps_;
     std::unordered_map<std::string, CliRule> tier2_cli_;
-    std::vector<std::string> core_protected_prefixes_{
-        "c:\\windows",
-        "c:/windows",
-        "system32",
-        "syswow64",
-        "windowsapps",
-    };
-    std::vector<std::string> mutation_protected_prefixes_{
-        "c:\\program files",
-        "c:\\program files (x86)",
-        "c:/program files",
-        "c:/program files (x86)",
-    };
+    std::vector<std::string> blocked_metacharacters_;
+    std::vector<std::wstring> core_protected_prefixes_;
+    std::vector<std::wstring> mutation_protected_prefixes_;
 
     std::mutex pending_mu_;
-    std::unordered_map<std::string, ActionRequest> pending_actions_;
+    std::unordered_map<std::string, PendingAction> pending_actions_;
 };
 
 }  // namespace jarvis::security

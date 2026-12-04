@@ -3,10 +3,18 @@
 #endif
 #include <windows.h>
 
+#include <cwchar>
+
 namespace {
+
+bool g_clean_close = false;
 
 LRESULT CALLBACK dirty_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_CLOSE) {
+        if (g_clean_close) {
+            ::DestroyWindow(hwnd);
+            return 0;
+        }
         // Simulate unsaved-work dialog blocking automatic window closure.
         return 0;
     }
@@ -19,7 +27,8 @@ LRESULT CALLBACK dirty_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
 
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int) {
+    g_clean_close = (cmd_line != nullptr && std::wcsstr(cmd_line, L"--clean-close") != nullptr);
     WNDCLASSW wc{};
     wc.lpfnWndProc = dirty_wnd_proc;
     wc.hInstance = instance;

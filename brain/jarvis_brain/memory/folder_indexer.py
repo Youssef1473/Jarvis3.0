@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from jarvis_brain.memory.sqlite_store import get_connection_lock
+
 logger = logging.getLogger(__name__)
 
 
@@ -144,10 +146,11 @@ class FolderIndexer:
         self._embedder = embedder or CpuEmbedder()
 
     def index_folder(self, folder: Path | str) -> IndexStats:
-        existing: dict[str, tuple[float, str]] = {
-            row["path"]: (float(row["mtime"]), str(row["sha256"]))
-            for row in self._conn.execute("SELECT path, mtime, sha256 FROM files")
-        }
+        with get_connection_lock(self._conn):
+            existing: dict[str, tuple[float, str]] = {
+                row["path"]: (float(row["mtime"]), str(row["sha256"]))
+                for row in self._conn.execute("SELECT path, mtime, sha256 FROM files")
+            }
 
         scanned = 0
         skipped = 0
@@ -174,26 +177,30 @@ class FolderIndexer:
                 continue
 
             chunks = _chunk_text(content)
-            self._conn.execute("DELETE FROM chunks WHERE source_path = ?", (file_path,))
-            for chunk in chunks:
-                emb = self._embedder.embed_text(chunk)
+            chunk_rows = [
+                (file_path, chunk, self._embedder.embed_text(chunk))
+                for chunk in chunks
+            ]
+            with get_connection_lock(self._conn):
+                self._conn.execute("DELETE FROM chunks WHERE source_path = ?", (file_path,))
+                if chunk_rows:
+                    self._conn.executemany(
+                        "INSERT INTO chunks(source_path, content, embedding) VALUES (?, ?, ?)",
+                        chunk_rows,
+                    )
                 self._conn.execute(
-                    "INSERT INTO chunks(source_path, content, embedding) VALUES (?, ?, ?)",
-                    (file_path, chunk, emb),
+                    """
+                    INSERT INTO files(path, mtime, sha256) VALUES (?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime, sha256 = excluded.sha256
+                    """,
+                    (file_path, mtime, sha256),
                 )
-                indexed_chunks += 1
-
-            self._conn.execute(
-                """
-                INSERT INTO files(path, mtime, sha256) VALUES (?, ?, ?)
-                ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime, sha256 = excluded.sha256
-                """,
-                (file_path, mtime, sha256),
-            )
+            indexed_chunks += len(chunk_rows)
             indexed_files += 1
 
         if indexed_files > 0:
-            self._conn.commit()
+            with get_connection_lock(self._conn):
+                self._conn.commit()
 
         return IndexStats(
             scanned_files=scanned,

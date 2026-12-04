@@ -350,6 +350,298 @@ def test_ollama_stream_chat_sends_repeat_penalty_and_history() -> None:
     asyncio.run(_run())
 
 
+def test_stream_tts_chunks_does_not_block_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import concurrent.futures
+    import threading
+    import types
+    from jarvis_brain.tts.piper_engine import PiperCpuTts, stream_tts_chunks
+
+    class _SlowTts(PiperCpuTts):
+        def synthesize_pcm(self, text: str) -> bytes:
+            time.sleep(0.15)
+            return b"\x01\x00" * 64
+
+    async def _chunks() -> AsyncIterator[str]:
+        yield "Hello Jarvis."
+
+    sent: list[tuple[int, bytes, int, int]] = []
+
+    async def _send_audio(epoch_id: int, pcm: bytes, sample_rate: int, channels: int) -> None:
+        sent.append((epoch_id, pcm, sample_rate, channels))
+
+    async def _run() -> int:
+        ticks = 0
+        stop = asyncio.Event()
+
+        async def _heartbeat() -> None:
+            nonlocal ticks
+            while not stop.is_set():
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        hb_task = asyncio.create_task(_heartbeat())
+        try:
+            count = await stream_tts_chunks(
+                _SlowTts(sample_rate=22050),
+                _chunks(),
+                epoch_id=1,
+                active_epoch_fn=lambda: 1,
+                send_audio_fn=_send_audio,
+            )
+            assert count == 1
+        finally:
+            stop.set()
+            await hb_task
+        return ticks
+
+    heartbeat_ticks = asyncio.run(_run())
+    assert heartbeat_ticks >= 8, (
+        f"Event loop was blocked during TTS synthesis: heartbeat_ticks={heartbeat_ticks} < 8"
+    )
+
+    # Verify concurrent _try_load_voice calls construct the voice only once.
+    model_file = tmp_path / "dummy.onnx"
+    model_file.write_bytes(b"onnx")
+    load_calls = 0
+    load_count_lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
+    class _FakeConfig:
+        sample_rate = 22050
+
+    class _FakeVoice:
+        config = _FakeConfig()
+
+    class _FakePiperVoice:
+        @staticmethod
+        def load(path: str) -> _FakeVoice:
+            nonlocal load_calls
+            with load_count_lock:
+                load_calls += 1
+            time.sleep(0.05)
+            return _FakeVoice()
+
+    fake_piper_pkg = types.ModuleType("piper")
+    fake_piper_voice_mod = types.ModuleType("piper.voice")
+    fake_piper_voice_mod.PiperVoice = _FakePiperVoice  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "piper", fake_piper_pkg)
+    monkeypatch.setitem(sys.modules, "piper.voice", fake_piper_voice_mod)
+
+    tts = PiperCpuTts(model_path=model_file)
+
+    def _worker() -> object:
+        barrier.wait(timeout=2.0)
+        return tts._try_load_voice()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        voices = list(pool.map(lambda _: _worker(), range(4)))
+
+    assert load_calls == 1, f"Expected single PiperVoice.load call, got {load_calls}"
+    assert all(v is voices[0] and v is not None for v in voices)
+
+
+def test_stream_tts_chunks_drops_pcm_if_epoch_changes_during_synthesis() -> None:
+    import asyncio
+    from jarvis_brain.tts.piper_engine import PiperCpuTts, stream_tts_chunks
+
+    current_epoch = 1
+
+    class _EpochBumpingTts(PiperCpuTts):
+        def synthesize_pcm(self, text: str) -> bytes:
+            nonlocal current_epoch
+            current_epoch = 2
+            return b"\x01\x00" * 64
+
+    async def _chunks() -> AsyncIterator[str]:
+        yield "Should be dropped after synthesis."
+
+    sent: list[tuple[int, bytes, int, int]] = []
+
+    async def _send_audio(epoch_id: int, pcm: bytes, sample_rate: int, channels: int) -> None:
+        sent.append((epoch_id, pcm, sample_rate, channels))
+
+    async def _run() -> int:
+        return await stream_tts_chunks(
+            _EpochBumpingTts(sample_rate=22050),
+            _chunks(),
+            epoch_id=1,
+            active_epoch_fn=lambda: current_epoch,
+            send_audio_fn=_send_audio,
+        )
+
+    sent_frames = asyncio.run(_run())
+    assert sent_frames == 0
+    assert sent == []
+
+
+def test_hybrid_router_stream_reply_forwards_history_to_gemini() -> None:
+    import asyncio
+
+    captured: list[tuple[str, str, list[dict[str, str]] | None]] = []
+
+    class _HistoryGemini:
+        async def stream_generate(
+            self,
+            prompt: str,
+            system_prompt: str,
+            history: list[dict[str, str]] | None = None,
+        ) -> AsyncIterator[str]:
+            captured.append((prompt, system_prompt, history))
+            yield "Gemini reply"
+
+    async def _run() -> list[str]:
+        router = HybridRouter(
+            trie=FastCommandTrie(),
+            ollama=_StubOllama(),
+            gemini=_HistoryGemini(),
+        )
+        history = [
+            {"role": "user", "content": "Hello Jarvis"},
+            {"role": "assistant", "content": "Hello! How can I help?"},
+        ]
+        return [
+            tok
+            async for tok in router.stream_reply(
+                "What did I just say?",
+                prefer_local=False,
+                history=history,
+            )
+        ]
+
+    tokens = asyncio.run(_run())
+    assert tokens == ["Gemini reply"]
+    assert len(captured) == 1
+    assert captured[0][2] == [
+        {"role": "user", "content": "Hello Jarvis"},
+        {"role": "assistant", "content": "Hello! How can I help?"},
+    ]
+
+
+def test_gemini_client_stream_generate_includes_history_in_contents() -> None:
+    import asyncio
+    import json as json_mod
+    from typing import Any
+    from jarvis_brain.router.gemini_client import GeminiClient
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeStreamCtx:
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            payload = {"candidates": [{"content": {"parts": [{"text": "Hi!"}]}}]}
+            yield f"data: {json_mod.dumps(payload)}"
+
+    class _FakeClient:
+        def stream(self, method: str, url: str, json: dict[str, Any]) -> _FakeStreamCtx:
+            captured.append(json)
+            return _FakeStreamCtx()
+
+    async def _run() -> list[str]:
+        client = GeminiClient(api_key="test-key")
+        client._client = _FakeClient()
+        return [
+            tok
+            async for tok in client.stream_generate(
+                "Follow up?",
+                "System",
+                history=[
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello!"},
+                ],
+            )
+        ]
+
+    tokens = asyncio.run(_run())
+    assert tokens == ["Hi!"]
+    assert len(captured) == 1
+    assert captured[0]["contents"] == [
+        {"role": "user", "parts": [{"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello!"}]},
+        {"role": "user", "parts": [{"text": "Follow up?"}]},
+    ]
+
+
+def test_worker_get_time_speaks_formatted_local_time(tmp_path: Path) -> None:
+    import asyncio
+    from datetime import datetime, timedelta
+    from typing import Any
+    from jarvis_brain.ipc.protocol import AudioFrameHeader
+    from jarvis_brain.main import JarvisBrainWorker
+    from jarvis_brain.memory.sqlite_store import open_jarvis_db
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.ctrl_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
+            self.audio_inbox: asyncio.Queue[tuple[AudioFrameHeader, bytes]] = asyncio.Queue(
+                maxsize=16
+            )
+            self.sent_ctrl: list[dict[str, Any]] = []
+            self.sent_audio: list[tuple[int, bytes, int, int]] = []
+
+        async def send_ctrl(self, payload: dict[str, Any]) -> None:
+            self.sent_ctrl.append(payload)
+
+        async def send_audio(
+            self,
+            epoch_id: int,
+            pcm_bytes: bytes,
+            sample_rate: int = 16000,
+            channels: int = 1,
+        ) -> None:
+            self.sent_audio.append((epoch_id, pcm_bytes, sample_rate, channels))
+
+    async def _run() -> tuple[list[dict[str, Any]], list[tuple[int, bytes, int, int]], list[str]]:
+        db_conn = open_jarvis_db(tmp_path / "jarvis.db")
+        transport = _FakeTransport()
+        tts = PiperCpuTts(model_path=None)
+        router = HybridRouter(
+            trie=FastCommandTrie(),
+            ollama=_StubOllama(),
+            gemini=_StubGemini(),
+        )
+        worker = JarvisBrainWorker(
+            transport=transport,
+            db_conn=db_conn,
+            router=router,
+            tts=tts,
+            profile_path=tmp_path / "user_profile.md",
+        )
+        try:
+            t_before = datetime.now()
+            await worker._handle_utterance(1, "what time is it", emit_user_transcript=False)
+            t_after = datetime.now()
+            candidates: list[str] = []
+            for dt in (t_before, t_after, t_before - timedelta(seconds=1)):
+                raw = dt.strftime("%I:%M %p")
+                candidates.append(raw)
+                candidates.append(raw.lstrip("0"))
+            return transport.sent_ctrl, transport.sent_audio, candidates
+        finally:
+            db_conn.close()
+
+    sent_ctrl, sent_audio, candidates = asyncio.run(_run())
+    jarvis_msgs = [
+        m for m in sent_ctrl if m.get("type") == "transcript" and m.get("speaker") == "Jarvis"
+    ]
+    assert len(jarvis_msgs) == 1
+    reply = str(jarvis_msgs[0]["text"])
+    assert reply != "Checking the current time."
+    assert any(t in reply for t in candidates), f"Expected local time in reply, got: {reply!r}"
+    assert len(sent_audio) >= 1
+
+
 if __name__ == "__main__":
     trie_stats = _stage1_trie_latency_impl()
     fallback_ms = _piper_fallback_microbench_impl()

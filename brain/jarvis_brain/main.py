@@ -8,6 +8,7 @@ import struct
 import sys
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, Protocol
 
@@ -16,7 +17,7 @@ from jarvis_brain.ipc.protocol import AudioFrameHeader, is_system_scoped
 from jarvis_brain.memory.consolidator import MemoryConsolidator
 from jarvis_brain.memory.hybrid_search import HybridSearcher
 from jarvis_brain.memory.profile_sync import sync_markdown_to_sqlite
-from jarvis_brain.memory.sqlite_store import open_jarvis_db
+from jarvis_brain.memory.sqlite_store import get_connection_lock, open_jarvis_db
 from jarvis_brain.router.antigravity_bridge import AntigravityBridge
 from jarvis_brain.router.fast_trie import FastCommandTrie
 from jarvis_brain.router.gemini_client import GeminiClient
@@ -209,6 +210,7 @@ class JarvisBrainWorker:
         self.recent_utterances: list[str] = []
         self._chat_history: deque[dict[str, str]] = deque(maxlen=12)
         self._utterance_buffers: dict[int, bytearray] = {}
+        self._audio_arrived_events: dict[int, asyncio.Event] = {}
         self._pending_vision_queries: dict[int, str] = {}
         self._active_turn_task: asyncio.Task[None] | None = None
         self._active_turn_epoch: int = 0
@@ -225,6 +227,9 @@ class JarvisBrainWorker:
         self.active_epoch = new_epoch
         for stale_epoch in [e for e in self._utterance_buffers if e < new_epoch]:
             del self._utterance_buffers[stale_epoch]
+        for stale_epoch in [e for e in self._audio_arrived_events if e < new_epoch]:
+            ev = self._audio_arrived_events.pop(stale_epoch)
+            ev.set()
         for stale_epoch in [e for e in self._pending_vision_queries if e < new_epoch]:
             del self._pending_vision_queries[stale_epoch]
         self._pending_turn_tasks = [t for t in self._pending_turn_tasks if not t.done()]
@@ -232,6 +237,19 @@ class JarvisBrainWorker:
             task.cancel()
         if self._active_turn_task is not None and not self._active_turn_task.done():
             self._active_turn_task.cancel()
+
+    async def _retire_tasks(self, tasks: list[asyncio.Task[None]]) -> None:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        current = asyncio.current_task()
+        if current is not None and current.cancelling() > 0:
+            raise asyncio.CancelledError
 
     async def _retire_active_turn(self) -> None:
         tasks = [t for t in self._pending_turn_tasks if not t.done()]
@@ -242,16 +260,7 @@ class JarvisBrainWorker:
         ):
             tasks.append(self._active_turn_task)
         self._pending_turn_tasks.clear()
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
-            raise asyncio.CancelledError
+        await self._retire_tasks(tasks)
 
     def _on_turn_task_done(self, done_task: asyncio.Task[None]) -> None:
         self._pending_turn_tasks = [
@@ -394,6 +403,7 @@ class JarvisBrainWorker:
         if epoch_id > self.active_epoch:
             self.cancel_epoch(epoch_id)
         prev_task: asyncio.Task[None] | None = None
+        prev_tasks: list[asyncio.Task[None]] = []
         if (
             chain_same_epoch
             and self._active_turn_epoch == epoch_id
@@ -402,9 +412,20 @@ class JarvisBrainWorker:
         ):
             prev_task = self._active_turn_task
         else:
-            await self._retire_active_turn()
+            prev_tasks = [t for t in self._pending_turn_tasks if not t.done()]
+            if (
+                self._active_turn_task is not None
+                and not self._active_turn_task.done()
+                and self._active_turn_task not in prev_tasks
+            ):
+                prev_tasks.append(self._active_turn_task)
+            self._pending_turn_tasks.clear()
+            for task in prev_tasks:
+                task.cancel()
 
         async def _run() -> None:
+            if prev_tasks:
+                await self._retire_tasks(prev_tasks)
             if prev_task is not None and not prev_task.done():
                 try:
                     await prev_task
@@ -454,7 +475,11 @@ class JarvisBrainWorker:
 
             ocr_text = str(msg.get("ocr_text", "")).strip()
             ok = bool(msg.get("ok", True))
-            if not ok and not ocr_text and (image_path is None or not image_path.exists()):
+            if (
+                not ok
+                and not ocr_text
+                and (image_path is None or not await asyncio.to_thread(image_path.exists))
+            ):
                 err = str(msg.get("error", "")).strip() or "Screen capture failed."
                 await self._emit_spoken_reply(epoch_id, f"Screen capture failed: {err}")
                 return
@@ -462,6 +487,7 @@ class JarvisBrainWorker:
             route = VisionRouter.decide_route(
                 query=query,
                 gpu_guard_mode=self.router.gpu_guard_mode,
+                prefer_local_vlm=(self.router.gpu_guard_mode == "local_ready"),
                 has_ocr_text=bool(ocr_text),
             )
 
@@ -502,7 +528,7 @@ class JarvisBrainWorker:
             )
         finally:
             if image_path is not None:
-                image_path.unlink(missing_ok=True)
+                await asyncio.to_thread(image_path.unlink, missing_ok=True)
 
     async def _handle_find_files_result(self, epoch_id: int, msg: dict[str, Any]) -> None:
         paths: list[str] = []
@@ -620,6 +646,10 @@ class JarvisBrainWorker:
                     }
                 )
                 return
+            if cmd.intent == "get_time":
+                now_str = datetime.now().strftime("%I:%M %p").lstrip("0")
+                await self._emit_spoken_reply(epoch_id, f"It is currently {now_str}.")
+                return
         elif _is_screen_vision_query(utterance):
             self._pending_vision_queries[epoch_id] = utterance
             await self._transport.send_ctrl(
@@ -655,6 +685,35 @@ class JarvisBrainWorker:
             epoch_id, stt_res.text, emit_user_transcript=True
         )
 
+    async def _process_speech_end(self, epoch_id: int, expected_bytes: int) -> None:
+        """Drain trailing audio frames up to expected_bytes before running STT."""
+        try:
+            if expected_bytes > 0:
+                target_bytes = min(expected_bytes, MAX_UTTERANCE_BYTES)
+                buf = self._utterance_buffers.get(epoch_id)
+                if buf is None or len(buf) < target_bytes:
+                    ev = self._audio_arrived_events.setdefault(epoch_id, asyncio.Event())
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + 0.150
+                    while epoch_id >= self.active_epoch:
+                        buf = self._utterance_buffers.get(epoch_id)
+                        if buf is not None and len(buf) >= target_bytes:
+                            break
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        ev.clear()
+                        try:
+                            await asyncio.wait_for(ev.wait(), timeout=remaining)
+                        except TimeoutError:
+                            break
+        finally:
+            self._audio_arrived_events.pop(epoch_id, None)
+
+        pcm_buf = self._utterance_buffers.pop(epoch_id, None)
+        if pcm_buf and epoch_id >= self.active_epoch:
+            await self.process_speech_turn(epoch_id, bytes(pcm_buf))
+
     async def process_text_turn(self, epoch_id: int, text: str) -> None:
         """Process a direct text_query turn without invoking STT."""
         utterance = text.strip()
@@ -684,7 +743,7 @@ class JarvisBrainWorker:
                     if epoch_id < self.active_epoch:
                         img_path = str(msg.get("image_path", "")).strip()
                         if img_path:
-                            Path(img_path).unlink(missing_ok=True)
+                            await asyncio.to_thread(Path(img_path).unlink, missing_ok=True)
                         continue
                     await self._spawn_turn(
                         epoch_id,
@@ -703,22 +762,6 @@ class JarvisBrainWorker:
                         ),
                         chain_same_epoch=True,
                     )
-                elif msg_type == "vision_request":
-                    query = str(msg.get("query", ""))
-                    ocr_text = str(msg.get("ocr_text", ""))
-                    route = self.vision_router.decide_route(
-                        query=query,
-                        gpu_guard_mode=self.router.gpu_guard_mode,
-                        has_ocr_text=bool(ocr_text),
-                    )
-                    await self._transport.send_ctrl(
-                        {
-                            "type": "vision_result",
-                            "request_id": str(msg.get("request_id", "")),
-                            "backend": route.backend,
-                            "text": ocr_text if route.backend == "winrt_ocr" else route.reason,
-                        }
-                    )
                 continue
 
             if "epoch_id" not in msg:
@@ -733,15 +776,17 @@ class JarvisBrainWorker:
                     self.cancel_epoch(epoch_id)
                 self._utterance_buffers.setdefault(epoch_id, bytearray())
             elif msg_type == "speech_end":
-                pcm_buf = self._utterance_buffers.pop(epoch_id, None)
-                if pcm_buf and epoch_id >= self.active_epoch:
-                    pcm_bytes = bytes(pcm_buf)
+                if epoch_id >= self.active_epoch:
+                    expected_bytes = int(msg.get("expected_bytes", 0) or 0)
                     await self._spawn_turn(
                         epoch_id,
-                        lambda eid=epoch_id, data=pcm_bytes: self.process_speech_turn(
-                            eid, data
+                        lambda eid=epoch_id, exp=expected_bytes: self._process_speech_end(
+                            eid, exp
                         ),
                     )
+                else:
+                    self._utterance_buffers.pop(epoch_id, None)
+                    self._audio_arrived_events.pop(epoch_id, None)
             elif msg_type == "text_query":
                 text = str(msg.get("text", "")).strip()
                 if text and epoch_id >= self.active_epoch:
@@ -783,6 +828,9 @@ class JarvisBrainWorker:
             remaining = MAX_UTTERANCE_BYTES - len(buf)
             if remaining > 0 and pcm_bytes:
                 buf.extend(pcm_bytes[:remaining])
+            ev = self._audio_arrived_events.get(header.epoch_id)
+            if ev is not None:
+                ev.set()
 
     async def handle_idle_consolidation_loop(self, stop_event: asyncio.Event | None = None) -> None:
         while stop_event is None or not stop_event.is_set():
@@ -844,19 +892,38 @@ class JarvisBrainWorker:
                     logger.warning("Failed closing client resource", exc_info=True)
             if self._owns_db_conn:
                 try:
-                    self._conn.close()
+                    def _close_db() -> None:
+                        with get_connection_lock(self._conn):
+                            self._conn.close()
+
+                    await asyncio.to_thread(_close_db)
                 except Exception:
                     logger.warning("Failed closing owned SQLite connection", exc_info=True)
+
+
+def _resolve_piper_model_path(models_dir: Path) -> Path:
+    return next(
+        (
+            p
+            for p in (
+                models_dir / "en_GB-alan-medium.onnx",
+                models_dir / "en_US-ryan-medium.onnx",
+                models_dir / "en_US-lessac-medium.onnx",
+            )
+            if p.exists()
+        ),
+        models_dir / "en_US-lessac-medium.onnx",
+    )
 
 
 async def run_worker(echo_test: bool = False) -> None:
     client = DualPipeClient()
     await client.connect()
-    await client.send_ctrl({"type": "worker_ready"})
 
     if echo_test:
         echo_worker = EpochSessionWorker(client)
         try:
+            await client.send_ctrl({"type": "worker_ready"})
             async with asyncio.TaskGroup() as tg:
                 tg.create_task(client.run_ctrl_reader())
                 tg.create_task(client.run_audio_reader())
@@ -869,21 +936,13 @@ async def run_worker(echo_test: bool = False) -> None:
     project_root = Path(__file__).resolve().parents[2]
     data_dir = project_root / "data"
     models_dir = project_root / "models"
-    piper_model_path = next(
-        (
-            p
-            for p in (
-                models_dir / "en_GB-alan-medium.onnx",
-                models_dir / "en_US-ryan-medium.onnx",
-                models_dir / "en_US-lessac-medium.onnx",
-            )
-            if p.exists()
-        ),
-        models_dir / "en_US-lessac-medium.onnx",
-    )
+    piper_model_path = await asyncio.to_thread(_resolve_piper_model_path, models_dir)
+    db_conn = await asyncio.to_thread(open_jarvis_db, data_dir / "jarvis.db")
     tts_engine = PiperCpuTts(model_path=piper_model_path)
+    await asyncio.to_thread(tts_engine._try_load_voice)
     worker = JarvisBrainWorker(
         client,
+        db_conn=db_conn,
         tts=tts_engine,
         profile_path=data_dir / "user_profile.md",
         db_path=data_dir / "jarvis.db",
@@ -896,9 +955,14 @@ async def run_worker(echo_test: bool = False) -> None:
             tg.create_task(worker.handle_audio_loop())
             tg.create_task(worker.handle_idle_consolidation_loop())
             tg.create_task(worker.warmup_ollama_on_startup())
-            tg.create_task(asyncio.to_thread(tts_engine._try_load_voice))
+            await client.send_ctrl({"type": "worker_ready"})
     finally:
         await worker.aclose()
+        def _close_owned_db() -> None:
+            with get_connection_lock(db_conn):
+                db_conn.close()
+
+        await asyncio.to_thread(_close_owned_db)
         await client.close()
 
 

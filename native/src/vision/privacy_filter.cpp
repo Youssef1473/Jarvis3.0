@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 
 #include <cctype>
 #include <fstream>
@@ -27,6 +28,39 @@ std::string wide_to_utf8(std::wstring_view w) {
     ::WideCharToMultiByte(
         CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
     return out;
+}
+
+void inspect_window(HWND hwnd, std::string& out_exe, std::string& out_title) {
+    out_exe.clear();
+    out_title.clear();
+    if (hwnd == nullptr) {
+        return;
+    }
+
+    const int title_len = ::GetWindowTextLengthW(hwnd);
+    if (title_len > 0) {
+        std::wstring wtitle(static_cast<std::size_t>(title_len) + 1, L'\0');
+        const int copied = ::GetWindowTextW(hwnd, wtitle.data(), title_len + 1);
+        if (copied > 0) {
+            wtitle.resize(static_cast<std::size_t>(copied));
+            out_title = wide_to_utf8(wtitle);
+        }
+    }
+
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != 0) {
+        HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (proc != nullptr) {
+            std::wstring exe_buf(1024, L'\0');
+            DWORD exe_len = static_cast<DWORD>(exe_buf.size());
+            if (::QueryFullProcessImageNameW(proc, 0, exe_buf.data(), &exe_len)) {
+                exe_buf.resize(exe_len);
+                out_exe = wide_to_utf8(exe_buf);
+            }
+            ::CloseHandle(proc);
+        }
+    }
 }
 
 }  // namespace
@@ -132,33 +166,54 @@ PrivacyCheckResult PrivacyFilter::check_foreground_window() const {
         return result;
     }
 
-    const int title_len = ::GetWindowTextLengthW(hwnd);
-    if (title_len > 0) {
-        std::wstring wtitle(static_cast<std::size_t>(title_len) + 1, L'\0');
-        const int copied = ::GetWindowTextW(hwnd, wtitle.data(), title_len + 1);
-        wtitle.resize(static_cast<std::size_t>(copied));
-        result.window_title = wide_to_utf8(wtitle);
-    }
-
-    DWORD pid = 0;
-    ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != 0) {
-        HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (proc != nullptr) {
-            std::wstring exe_buf(1024, L'\0');
-            DWORD exe_len = static_cast<DWORD>(exe_buf.size());
-            if (::QueryFullProcessImageNameW(proc, 0, exe_buf.data(), &exe_len)) {
-                exe_buf.resize(exe_len);
-                result.executable = wide_to_utf8(exe_buf);
-            }
-            ::CloseHandle(proc);
-        }
-    }
-
+    inspect_window(hwnd, result.executable, result.window_title);
     if (is_blocked(result.executable, result.window_title)) {
         result.allowed = false;
         result.reason = "Screen capture refused by privacy_blocklist";
     }
+    return result;
+}
+
+PrivacyCheckResult PrivacyFilter::check_visible_windows() const {
+    PrivacyCheckResult result{};
+    struct EnumContext {
+        const PrivacyFilter* self;
+        PrivacyCheckResult* result;
+    } ctx{this, &result};
+
+    ::EnumWindows(
+        [](HWND hwnd, LPARAM lparam) -> BOOL {
+            auto* c = reinterpret_cast<EnumContext*>(lparam);
+            if (::IsWindowVisible(hwnd) == FALSE || ::IsIconic(hwnd) != FALSE) {
+                return TRUE;
+            }
+            DWORD cloaked = 0;
+            if (SUCCEEDED(::DwmGetWindowAttribute(
+                    hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+                cloaked != 0) {
+                return TRUE;
+            }
+            RECT rc{};
+            if (::GetWindowRect(hwnd, &rc) == FALSE ||
+                rc.right <= rc.left ||
+                rc.bottom <= rc.top) {
+                return TRUE;
+            }
+
+            std::string exe;
+            std::string title;
+            inspect_window(hwnd, exe, title);
+            if (c->self->is_blocked(exe, title)) {
+                c->result->allowed = false;
+                c->result->executable = std::move(exe);
+                c->result->window_title = std::move(title);
+                c->result->reason = "Screen capture refused by privacy_blocklist";
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
     return result;
 }
 

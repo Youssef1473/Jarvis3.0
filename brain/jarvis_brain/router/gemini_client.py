@@ -34,6 +34,7 @@ class GeminiClient:
         self,
         prompt: str,
         system_prompt: str,
+        history: list[dict[str, str]] | None = None,
     ) -> AsyncIterator[str]:
         if not self._api_key:
             raise RuntimeError("GEMINI_API_KEY is not set")
@@ -43,9 +44,19 @@ class GeminiClient:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self._model}:streamGenerateContent?alt=sse&key={self._api_key}"
         )
+        contents: list[dict[str, Any]] = []
+        if history:
+            for turn in history:
+                content = str(turn.get("content", "")).strip()
+                if not content:
+                    continue
+                raw_role = str(turn.get("role", "user")).strip().lower()
+                role = "model" if raw_role in ("assistant", "model") else "user"
+                contents.append({"role": role, "parts": [{"text": content}]})
+        contents.append({"role": "user", "parts": [{"text": prompt}]})
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "contents": contents,
         }
         async with client.stream("POST", url, json=body) as resp:
             resp.raise_for_status()

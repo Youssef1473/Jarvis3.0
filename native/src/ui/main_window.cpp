@@ -7,9 +7,13 @@
 #include <QFile>
 #include <QHBoxLayout>
 #include <QMenu>
+#include <QMetaObject>
+#include <QPointer>
 #include <QSaveFile>
 #include <QStyle>
 #include <QVBoxLayout>
+
+#include <utility>
 
 namespace jarvis::ui {
 
@@ -58,26 +62,61 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(ptt_btn_, &QPushButton::clicked,
             this, &MainWindow::ptt_triggered);
 
+    profile_io_thread_ = std::jthread([this]() { profile_io_loop(); });
+
     const auto profile_fs = jarvis::system::resolve_project_root() / "data" / "user_profile.md";
     const QString profile_dir = QString::fromStdWString(profile_fs.parent_path().wstring());
     const QString profile_path = QString::fromStdWString(profile_fs.wstring());
-    QFile profile_file(profile_path);
-    if (profile_file.open(QFile::ReadOnly | QFile::Text)) {
-        memory_editor_tab_->set_profile_text(QString::fromUtf8(profile_file.readAll()));
-    }
+    const QPointer<MainWindow> self(this);
+    enqueue_profile_io([self, profile_path]() {
+        QFile profile_file(profile_path);
+        if (!profile_file.open(QFile::ReadOnly | QFile::Text)) {
+            return;
+        }
+        const QString text = QString::fromUtf8(profile_file.readAll());
+        QMetaObject::invokeMethod(
+            self,
+            [self, text]() {
+                if (self && self->memory_editor_tab_ != nullptr) {
+                    self->memory_editor_tab_->set_profile_text(text);
+                }
+            },
+            Qt::QueuedConnection);
+    });
     connect(memory_editor_tab_, &MemoryEditorTab::save_profile_requested, this,
             [this, profile_dir, profile_path](const QString& markdown) {
-                QDir().mkpath(profile_dir);
-                QSaveFile out(profile_path);
-                if (out.open(QIODevice::WriteOnly | QIODevice::Text)) {
-                    out.write(markdown.toUtf8());
-                    if (out.commit()) {
-                        Q_EMIT profile_saved(profile_path);
+                const QPointer<MainWindow> self(this);
+                enqueue_profile_io([self, profile_dir, profile_path, markdown]() {
+                    QDir().mkpath(profile_dir);
+                    QSaveFile out(profile_path);
+                    if (out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                        out.write(markdown.toUtf8());
+                        if (out.commit()) {
+                            QMetaObject::invokeMethod(
+                                self,
+                                [self, profile_path]() {
+                                    if (self) {
+                                        Q_EMIT self->profile_saved(profile_path);
+                                    }
+                                },
+                                Qt::QueuedConnection);
+                        }
                     }
-                }
+                });
             });
 
     setup_tray_icon();
+}
+
+MainWindow::~MainWindow() {
+    {
+        std::lock_guard<std::mutex> lock(profile_io_mu_);
+        stop_profile_io_ = true;
+    }
+    profile_io_cv_.notify_all();
+    if (profile_io_thread_.joinable()) {
+        profile_io_thread_.join();
+    }
 }
 
 void MainWindow::setup_tray_icon() {
@@ -135,11 +174,46 @@ void MainWindow::submit_current_prompt() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    force_quit_ = true;
+    if (!force_quit_ && tray_icon_ != nullptr && tray_icon_->isVisible()) {
+        event->ignore();
+        hide();
+        return;
+    }
     if (tray_icon_ != nullptr) {
         tray_icon_->hide();
     }
     QMainWindow::closeEvent(event);
+}
+
+void MainWindow::enqueue_profile_io(std::function<void()> task) {
+    {
+        std::lock_guard<std::mutex> lock(profile_io_mu_);
+        if (stop_profile_io_) {
+            return;
+        }
+        profile_io_queue_.push_back(std::move(task));
+    }
+    profile_io_cv_.notify_one();
+}
+
+void MainWindow::profile_io_loop() {
+    while (true) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(profile_io_mu_);
+            profile_io_cv_.wait(lock, [this]() {
+                return stop_profile_io_ || !profile_io_queue_.empty();
+            });
+            if (stop_profile_io_ && profile_io_queue_.empty()) {
+                return;
+            }
+            task = std::move(profile_io_queue_.front());
+            profile_io_queue_.pop_front();
+        }
+        if (task) {
+            task();
+        }
+    }
 }
 
 }  // namespace jarvis::ui

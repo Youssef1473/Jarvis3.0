@@ -27,16 +27,18 @@ ConfirmationCard::ConfirmationCard(QWidget* parent) : QWidget(parent) {
     root->addLayout(btn_row);
 
     connect(approve_btn_, &QPushButton::clicked, this, [this]() {
-        if (!current_action_id_.isEmpty()) {
-            const QString id = current_action_id_;
-            clear_request();
+        if (!queue_.empty()) {
+            const QString id = queue_.front().action_id;
+            queue_.pop_front();
+            display_front();
             Q_EMIT approved(id);
         }
     });
     connect(reject_btn_, &QPushButton::clicked, this, [this]() {
-        if (!current_action_id_.isEmpty()) {
-            const QString id = current_action_id_;
-            clear_request();
+        if (!queue_.empty()) {
+            const QString id = queue_.front().action_id;
+            queue_.pop_front();
+            display_front();
             Q_EMIT rejected(id);
         }
     });
@@ -47,20 +49,37 @@ ConfirmationCard::ConfirmationCard(QWidget* parent) : QWidget(parent) {
 void ConfirmationCard::present_request(
     const QString& action_id,
     const QString& executable,
-    const QStringList& argv) {
-    current_action_id_ = action_id;
-    const QString cmd = argv.isEmpty()
-        ? executable
-        : QStringLiteral("%1 %2").arg(executable, argv.join(QLatin1Char(' ')));
-    header_label_->setText(QStringLiteral("Tier-2 Confirmation Required (%1)").arg(action_id));
-    command_label_->setText(cmd);
-    setVisible(true);
+    const QStringList& argv,
+    const QString& target_path) {
+    queue_.push_back(PendingCardItem{action_id, executable, argv, target_path});
+    if (queue_.size() == 1) {
+        display_front();
+    }
 }
 
 void ConfirmationCard::clear_request() {
-    current_action_id_.clear();
-    command_label_->clear();
-    setVisible(false);
+    queue_.clear();
+    display_front();
+}
+
+void ConfirmationCard::display_front() {
+    if (queue_.empty()) {
+        header_label_->setText(QStringLiteral("Tier-2 Action Confirmation"));
+        command_label_->clear();
+        setVisible(false);
+        return;
+    }
+
+    const auto& item = queue_.front();
+    QString cmd = item.argv.isEmpty()
+        ? item.executable
+        : QStringLiteral("%1 %2").arg(item.executable, item.argv.join(QLatin1Char(' ')));
+    if (!item.target_path.isEmpty()) {
+        cmd += QStringLiteral("\nTarget: %1").arg(item.target_path);
+    }
+    header_label_->setText(QStringLiteral("Tier-2 Confirmation Required (%1)").arg(item.action_id));
+    command_label_->setText(cmd);
+    setVisible(true);
 }
 
 }  // namespace jarvis::ui

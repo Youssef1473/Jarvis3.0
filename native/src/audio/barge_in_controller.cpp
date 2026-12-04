@@ -63,6 +63,10 @@ std::uint64_t BargeInController::active_epoch() const noexcept {
     return active_epoch_.load(std::memory_order_acquire);
 }
 
+const std::atomic<std::uint64_t>& BargeInController::active_epoch_atomic() const noexcept {
+    return active_epoch_;
+}
+
 bool BargeInController::is_listening() const noexcept {
     return listening_.load(std::memory_order_acquire);
 }

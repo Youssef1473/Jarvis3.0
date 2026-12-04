@@ -8,7 +8,8 @@
 #include <fstream>
 #include <span>
 
-#if __has_include(<onnxruntime_cxx_api.h>)
+#if (defined(JARVIS_ONNXRUNTIME_ENABLED) && JARVIS_ONNXRUNTIME_ENABLED) || \
+    (!defined(JARVIS_ONNXRUNTIME_ENABLED) && __has_include(<onnxruntime_cxx_api.h>))
 #include <onnxruntime_cxx_api.h>
 #define JARVIS_HAS_ONNXRUNTIME 1
 #else
@@ -82,31 +83,74 @@ bool VadWakeword::load_config(const std::filesystem::path& wake_words_json) {
 
     config_ = std::move(parsed);
 
+    const auto resolve_model_path = [&wake_words_json](const std::filesystem::path& p) {
+        if (p.empty()) {
+            return p;
+        }
+        std::error_code ec;
+        if (std::filesystem::exists(p, ec)) {
+            return p;
+        }
+        if (p.is_relative() && wake_words_json.has_parent_path()) {
+            const auto repo_rel = wake_words_json.parent_path().parent_path() / p;
+            if (std::filesystem::exists(repo_rel, ec)) {
+                return repo_rel;
+            }
+        }
+        return p;
+    };
+
+    bool vad_loaded = false;
+    std::size_t ww_loaded = 0;
+
 #if JARVIS_HAS_ONNXRUNTIME
     ort_state_->session_options.SetIntraOpNumThreads(1);
     ort_state_->session_options.SetInterOpNumThreads(1);
     ort_state_->session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
-    if (std::filesystem::exists(config_.vad_model_path)) {
-        ort_state_->vad_session = std::make_unique<Ort::Session>(
-            ort_state_->env,
-            config_.vad_model_path.c_str(),
-            ort_state_->session_options);
+    ort_state_->vad_session.reset();
+    const std::filesystem::path vad_path = resolve_model_path(config_.vad_model_path);
+    std::error_code ec;
+    if (!vad_path.empty() && std::filesystem::exists(vad_path, ec)) {
+        try {
+            ort_state_->vad_session = std::make_unique<Ort::Session>(
+                ort_state_->env,
+                vad_path.c_str(),
+                ort_state_->session_options);
+            vad_loaded = (ort_state_->vad_session != nullptr);
+        } catch (...) {
+            ort_state_->vad_session.reset();
+            vad_loaded = false;
+        }
     }
 
     ort_state_->wakeword_sessions.clear();
     ort_state_->active_wakewords.clear();
     for (const auto& spec : config_.wake_words) {
-        if (std::filesystem::exists(spec.model_path)) {
-            ort_state_->wakeword_sessions.push_back(std::make_unique<Ort::Session>(
-                ort_state_->env,
-                spec.model_path.c_str(),
-                ort_state_->session_options));
-            ort_state_->active_wakewords.push_back(spec);
+        const std::filesystem::path ww_path = resolve_model_path(spec.model_path);
+        if (!ww_path.empty() && std::filesystem::exists(ww_path, ec)) {
+            try {
+                ort_state_->wakeword_sessions.push_back(std::make_unique<Ort::Session>(
+                    ort_state_->env,
+                    ww_path.c_str(),
+                    ort_state_->session_options));
+                ort_state_->active_wakewords.push_back(spec);
+            } catch (...) {
+                // Skip invalid wake-word model; degraded status reflects missing models.
+            }
         }
     }
+    ww_loaded = ort_state_->wakeword_sessions.size();
     ort_state_->initialized = true;
+#else
+    (void)resolve_model_path;
 #endif
+
+    vad_model_loaded_.store(vad_loaded, std::memory_order_release);
+    wakeword_models_loaded_.store(ww_loaded, std::memory_order_release);
+    const bool is_degraded = (JARVIS_HAS_ONNXRUNTIME == 0) || !vad_loaded ||
+                             (!config_.wake_words.empty() && ww_loaded == 0);
+    degraded_.store(is_degraded, std::memory_order_release);
 
     return true;
 }
@@ -160,10 +204,15 @@ void VadWakeword::notify_audio_ready() noexcept {
 }
 
 void VadWakeword::on_ptt_pressed() noexcept {
-    const CaptureState prev = state_.exchange(CaptureState::StreamingSpeech, std::memory_order_acq_rel);
-    if (prev != CaptureState::StreamingSpeech && on_state_change_) {
-        on_state_change_(CaptureState::StreamingSpeech, "ptt");
+    reset_silence_requested_.store(true, std::memory_order_release);
+    utterance_bytes_.store(0, std::memory_order_release);
+    if (on_state_change_) {
+        try {
+            on_state_change_(CaptureState::StreamingSpeech, "ptt");
+        } catch (...) {
+        }
     }
+    state_.store(CaptureState::StreamingSpeech, std::memory_order_release);
 }
 
 void VadWakeword::reset_to_idle() noexcept {
@@ -183,6 +232,10 @@ std::uint64_t VadWakeword::vad_invocations() const noexcept {
 
 std::uint64_t VadWakeword::wakeword_invocations() const noexcept {
     return wakeword_invocations_.load(std::memory_order_acquire);
+}
+
+std::uint64_t VadWakeword::utterance_bytes() const noexcept {
+    return utterance_bytes_.load(std::memory_order_acquire);
 }
 
 void VadWakeword::worker_thread_proc() {
@@ -227,19 +280,30 @@ void VadWakeword::worker_thread_proc() {
                     wakeword_invocations_.fetch_add(1, std::memory_order_release);
                     const std::string hit = evaluate_wakewords(float_frame.data(), kVadFrameSamples);
                     if (!hit.empty()) {
-                        state_.store(CaptureState::StreamingSpeech, std::memory_order_release);
+                        reset_silence_requested_.store(false, std::memory_order_release);
                         silence_frames = 0;
+                        utterance_bytes_.store(0, std::memory_order_release);
                         if (on_state_change_) {
                             on_state_change_(CaptureState::StreamingSpeech, hit);
                         }
+                        state_.store(CaptureState::StreamingSpeech, std::memory_order_release);
                         if (on_speech_frame_) {
                             on_speech_frame_(pcm_frame.data(), kVadFrameSamples);
+                            utterance_bytes_.fetch_add(
+                                static_cast<std::uint64_t>(kVadFrameSamples * sizeof(std::int16_t)),
+                                std::memory_order_acq_rel);
                         }
                     }
                 }
             } else {
                 if (on_speech_frame_) {
                     on_speech_frame_(pcm_frame.data(), kVadFrameSamples);
+                    utterance_bytes_.fetch_add(
+                        static_cast<std::uint64_t>(kVadFrameSamples * sizeof(std::int16_t)),
+                        std::memory_order_acq_rel);
+                }
+                if (reset_silence_requested_.exchange(false, std::memory_order_acq_rel)) {
+                    silence_frames = 0;
                 }
                 if (speech_prob < config_.vad_threshold) {
                     ++silence_frames;
@@ -336,6 +400,15 @@ std::string VadWakeword::evaluate_wakewords(const float* samples, std::size_t co
     (void)count;
 #endif
     return {};
+}
+
+VadRuntimeStatus VadWakeword::status() const noexcept {
+    return VadRuntimeStatus{
+        JARVIS_HAS_ONNXRUNTIME != 0,
+        vad_model_loaded_.load(std::memory_order_acquire),
+        wakeword_models_loaded_.load(std::memory_order_acquire),
+        degraded_.load(std::memory_order_acquire),
+    };
 }
 
 }  // namespace jarvis::audio

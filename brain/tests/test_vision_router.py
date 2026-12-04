@@ -699,6 +699,140 @@ def test_cancel_unstarted_batched_turn_does_not_wedge_is_idle(
     run_sandboxed_async(_scenario())
 
 
+def test_handle_vision_result_local_ready_selects_local_vlm(
+    tmp_path: Path,
+    run_sandboxed_async: Callable[[Coroutine[Any, Any, Any]], Any],
+) -> None:
+    from PIL import Image  # type: ignore[import-not-found]
+
+    async def _scenario() -> None:
+        img_path = tmp_path / "screen.bmp"
+        Image.new("RGBA", (4, 4), (10, 20, 30, 255)).save(img_path)
+
+        db_conn = open_jarvis_db(tmp_path / "jarvis.db")
+        transport = _FakeTransport()
+        tts = _FakeTts()
+        router = HybridRouter(
+            trie=FastCommandTrie(),
+            ollama=_StubOllama(),
+            gemini=_StubGemini(),
+        )
+        router.gpu_guard_mode = "local_ready"
+        worker = JarvisBrainWorker(
+            transport=transport,
+            db_conn=db_conn,
+            router=router,
+            tts=tts,  # type: ignore[arg-type]
+            profile_path=tmp_path / "user_profile.md",
+        )
+        worker.active_epoch = 2
+
+        vlm_calls: list[tuple[str, bytes]] = []
+        gemini_calls: list[tuple[str, bytes]] = []
+
+        async def _fake_infer_single_frame(query: str, webp_bytes: bytes) -> str:
+            vlm_calls.append((query, webp_bytes))
+            return "The submit button is at the bottom right."
+
+        async def _fake_stream_gemini_webp(query: str, webp_bytes: bytes) -> AsyncIterator[str]:
+            gemini_calls.append((query, webp_bytes))
+            yield "Gemini fallback."
+
+        worker.vlm_swapper.infer_single_frame = _fake_infer_single_frame  # type: ignore[method-assign]
+        worker.vision_router.stream_gemini_webp = _fake_stream_gemini_webp  # type: ignore[method-assign]
+        try:
+            await worker._handle_vision_result(
+                epoch_id=2,
+                query="Where is the submit button?",
+                msg={
+                    "type": "vision_result",
+                    "epoch_id": 2,
+                    "ok": True,
+                    "ocr_text": "",
+                    "image_path": str(img_path),
+                },
+            )
+            assert len(vlm_calls) == 1
+            assert vlm_calls[0][0] == "Where is the submit button?"
+            assert vlm_calls[0][1][:4] == b"RIFF"
+            assert gemini_calls == []
+            assert any(
+                m.get("type") == "transcript"
+                and m.get("speaker") == "Jarvis"
+                and "submit button" in str(m.get("text", ""))
+                for m in transport.sent_ctrl
+            )
+            assert len(transport.sent_audio) >= 1
+        finally:
+            db_conn.close()
+
+    run_sandboxed_async(_scenario())
+
+
+def test_handle_ctrl_loop_ignores_legacy_vision_request(
+    tmp_path: Path,
+    run_sandboxed_async: Callable[[Coroutine[Any, Any, Any]], Any],
+) -> None:
+    async def _scenario() -> None:
+        db_conn = open_jarvis_db(tmp_path / "jarvis.db")
+        transport = _FakeTransport()
+        tts = _FakeTts()
+        router = HybridRouter(
+            trie=FastCommandTrie(),
+            ollama=_StubOllama(),
+            gemini=_StubGemini(),
+        )
+        worker = JarvisBrainWorker(
+            transport=transport,
+            db_conn=db_conn,
+            router=router,
+            tts=tts,  # type: ignore[arg-type]
+            profile_path=tmp_path / "user_profile.md",
+        )
+        try:
+            async with asyncio.TaskGroup() as tg:
+                ctrl_task = tg.create_task(worker.handle_ctrl_loop())
+                try:
+                    await transport.ctrl_inbox.put(
+                        {
+                            "type": "vision_request",
+                            "request_id": "legacy-1",
+                            "query": "what is on screen",
+                            "ocr_text": "hello",
+                        }
+                    )
+                    await transport.ctrl_inbox.put(
+                        {
+                            "type": "tool_result",
+                            "epoch_id": 2,
+                            "status": "executed",
+                            "executable": "wasapi_volume",
+                            "detail": "Done",
+                        }
+                    )
+                    for _ in range(50):
+                        if any(
+                            m.get("type") == "transcript" and m.get("speaker") == "Jarvis"
+                            for m in transport.sent_ctrl
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                finally:
+                    ctrl_task.cancel()
+                    if (
+                        worker._active_turn_task is not None
+                        and not worker._active_turn_task.done()
+                    ):
+                        worker._active_turn_task.cancel()
+                        await asyncio.sleep(0)
+
+            assert not any(m.get("type") == "vision_result" for m in transport.sent_ctrl)
+        finally:
+            db_conn.close()
+
+    run_sandboxed_async(_scenario())
+
+
 if __name__ == "__main__":
     test_vision_router_decisions()
     print("VisionRouter routing decisions: PASSED")

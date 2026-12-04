@@ -52,6 +52,7 @@ public:
 
     /// Evaluates whether the 10-second cooldown hysteresis has elapsed.
     void evaluate_cooldown(Clock::time_point now = Clock::now());
+    void set_cooldown_duration(std::chrono::milliseconds cooldown_duration) noexcept;
 
     [[nodiscard]] GpuGuardState state() const noexcept;
     [[nodiscard]] std::size_t active_watchlist_count() const noexcept;

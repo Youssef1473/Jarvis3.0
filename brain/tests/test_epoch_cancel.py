@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +23,12 @@ from jarvis_brain.ipc.protocol import (
     is_system_scoped,
     is_turn_scoped,
 )
-from jarvis_brain.main import EpochSessionWorker, generate_test_tone_pcm
+from jarvis_brain.main import (
+    EpochSessionWorker,
+    JarvisBrainWorker,
+    generate_test_tone_pcm,
+)
+from jarvis_brain.memory.sqlite_store import open_jarvis_db
 from jarvis_brain.router.ollama_client import OllamaClient
 from jarvis_brain.vision.vlm_swapper import VlmSwapper
 
@@ -126,3 +135,176 @@ async def test_gpu_guard_blocks_ollama_and_vlm_directly() -> None:
 
         with pytest.raises(RuntimeError, match="GPU Guard"):
             _ = await vlm.infer_single_frame("describe", b"123")
+
+
+class _BrainTestTransport:
+    def __init__(self) -> None:
+        self.ctrl_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+        self.audio_inbox: asyncio.Queue[tuple[AudioFrameHeader, bytes]] = asyncio.Queue(
+            maxsize=32
+        )
+        self.sent_ctrl: list[dict[str, Any]] = []
+        self.sent_audio: list[tuple[int, bytes, int, int]] = []
+
+    async def send_ctrl(self, payload: dict[str, Any]) -> None:
+        self.sent_ctrl.append(payload)
+
+    async def send_audio(
+        self,
+        epoch_id: int,
+        pcm_bytes: bytes,
+        sample_rate: int = 16000,
+        channels: int = 1,
+    ) -> None:
+        self.sent_audio.append((epoch_id, pcm_bytes, sample_rate, channels))
+
+
+@pytest.mark.asyncio
+async def test_gpu_guard_zero_vram_does_not_block_ctrl_loop(tmp_path: Path) -> None:
+    transport = _BrainTestTransport()
+    db_conn = open_jarvis_db(tmp_path / "jarvis.db")
+    worker = JarvisBrainWorker(
+        transport,
+        db_conn=db_conn,
+        profile_path=tmp_path / "user_profile.md",
+        db_path=tmp_path / "jarvis.db",
+    )
+
+    unload_started = asyncio.Event()
+    vlm_unload_called = asyncio.Event()
+    stream_started = asyncio.Event()
+    stream_cancelled = asyncio.Event()
+
+    async def slow_ollama_unload(timeout_s: float = 2.0) -> bool:
+        unload_started.set()
+        await asyncio.sleep(5.0)
+        return True
+
+    async def spy_vlm_unload() -> bool:
+        vlm_unload_called.set()
+        return True
+
+    class _HangingStreamResp:
+        def raise_for_status(self) -> None:
+            return
+
+        async def aiter_lines(self) -> AsyncIterator[str]:
+            yield '{"message": {"content": "hello"}, "done": false}'
+            stream_started.set()
+            await asyncio.Event().wait()
+
+    class _HangingHttpClient:
+        @asynccontextmanager
+        async def stream(
+            self, method: str, url: str, json: dict[str, Any]
+        ) -> AsyncIterator[_HangingStreamResp]:
+            yield _HangingStreamResp()
+
+        async def aclose(self) -> None:
+            return
+
+    worker.ollama._client = _HangingHttpClient()
+    worker.ollama.unload = slow_ollama_unload  # type: ignore[method-assign]
+    worker.vlm_swapper.unload_vlm = spy_vlm_unload  # type: ignore[method-assign]
+
+    async def run_local_stream() -> None:
+        try:
+            async for _ in worker.ollama.stream_chat("hi", "sys"):
+                pass
+        except asyncio.CancelledError:
+            stream_cancelled.set()
+            raise
+
+    llm_task = asyncio.create_task(run_local_stream())
+    await asyncio.wait_for(stream_started.wait(), timeout=1.0)
+
+    ctrl_task = asyncio.create_task(worker.handle_ctrl_loop())
+    try:
+        t0 = time.perf_counter()
+        await transport.ctrl_inbox.put({"type": "gpu_guard", "mode": "zero_vram"})
+        await transport.ctrl_inbox.put({"type": "cancel", "epoch_id": 2})
+
+        while worker.active_epoch < 2:
+            if time.perf_counter() - t0 > 0.5:
+                break
+            await asyncio.sleep(0.002)
+        elapsed_s = time.perf_counter() - t0
+
+        assert worker.active_epoch == 2
+        assert elapsed_s < 0.05, f"ctrl loop blocked for {elapsed_s:.3f}s"
+
+        await asyncio.wait_for(stream_cancelled.wait(), timeout=0.2)
+        assert llm_task.cancelled()
+
+        await asyncio.wait_for(unload_started.wait(), timeout=0.2)
+        await asyncio.wait_for(vlm_unload_called.wait(), timeout=0.2)
+    finally:
+        ctrl_task.cancel()
+        llm_task.cancel()
+        await asyncio.gather(ctrl_task, llm_task, return_exceptions=True)
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_retire_active_turn_does_not_stall_ctrl_loop(tmp_path: Path) -> None:
+    transport = _BrainTestTransport()
+    db_conn = open_jarvis_db(tmp_path / "jarvis.db")
+    worker = JarvisBrainWorker(
+        transport,
+        db_conn=db_conn,
+        profile_path=tmp_path / "user_profile.md",
+        db_path=tmp_path / "jarvis.db",
+    )
+
+    thread_entered = threading.Event()
+    release_thread = threading.Event()
+
+    def blocking_search(query: str, limit: int = 3) -> list[Any]:
+        thread_entered.set()
+        release_thread.wait(timeout=2.0)
+        return []
+
+    orig_process_text_turn = worker.process_text_turn
+
+    async def slow_cleanup_text_turn(epoch_id: int, text: str) -> None:
+        if epoch_id == 1:
+            try:
+                await asyncio.to_thread(blocking_search, text, 3)
+            finally:
+                await asyncio.sleep(0.5)
+            return
+        await orig_process_text_turn(epoch_id, text)
+
+    worker.process_text_turn = slow_cleanup_text_turn  # type: ignore[method-assign]
+
+    ctrl_task = asyncio.create_task(worker.handle_ctrl_loop())
+    try:
+        await transport.ctrl_inbox.put(
+            {"type": "text_query", "epoch_id": 1, "text": "tell me about quantum mechanics"}
+        )
+        # Wait until turn 1 is blocked inside asyncio.to_thread(searcher.search)
+        for _ in range(100):
+            if thread_entered.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert thread_entered.is_set()
+
+        t0 = time.perf_counter()
+        await transport.ctrl_inbox.put(
+            {"type": "text_query", "epoch_id": 2, "text": "newer query"}
+        )
+        await transport.ctrl_inbox.put({"type": "cancel", "epoch_id": 3})
+
+        while worker.active_epoch < 3:
+            if time.perf_counter() - t0 > 0.5:
+                break
+            await asyncio.sleep(0.002)
+        elapsed_s = time.perf_counter() - t0
+
+        assert worker.active_epoch == 3
+        assert elapsed_s < 0.05, f"ctrl loop stalled for {elapsed_s:.3f}s"
+    finally:
+        release_thread.set()
+        ctrl_task.cancel()
+        await asyncio.gather(ctrl_task, return_exceptions=True)
+        await worker.aclose()

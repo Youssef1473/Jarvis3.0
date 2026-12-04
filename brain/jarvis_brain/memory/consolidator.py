@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
 from jarvis_brain.memory.profile_sync import sync_facts_to_markdown
+from jarvis_brain.memory.sqlite_store import get_connection_lock
 
 _PREFERENCE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bi\s+prefer\s+(.+)", re.IGNORECASE),
@@ -26,9 +28,16 @@ class MemoryConsolidator:
         self._profile_path = Path(profile_path)
 
     @staticmethod
+    def _hash_key(prefix: str, value: str) -> str:
+        digest = hashlib.blake2b(
+            value.strip().lower().encode("utf-8"), digest_size=6
+        ).hexdigest()
+        return f"{prefix}_{digest}"
+
+    @staticmethod
     def extract_facts(utterances: list[str]) -> list[tuple[str, str]]:
         extracted: list[tuple[str, str]] = []
-        for idx, text in enumerate(utterances):
+        for text in utterances:
             cleaned = text.strip().rstrip(".!?")
             if not cleaned:
                 continue
@@ -38,11 +47,13 @@ class MemoryConsolidator:
                 continue
             m_pref = _PREFERENCE_PATTERNS[0].search(cleaned)
             if m_pref is not None:
-                extracted.append((f"preference_{idx + 1}", m_pref.group(1).strip()))
+                val = m_pref.group(1).strip()
+                extracted.append((MemoryConsolidator._hash_key("preference", val), val))
                 continue
             m_always = _PREFERENCE_PATTERNS[2].search(cleaned)
             if m_always is not None:
-                extracted.append((f"routine_{idx + 1}", m_always.group(1).strip()))
+                val = m_always.group(1).strip()
+                extracted.append((MemoryConsolidator._hash_key("routine", val), val))
         return extracted
 
     def consolidate_if_idle(
@@ -59,17 +70,18 @@ class MemoryConsolidator:
             return 0
 
         now_iso = datetime.now(UTC).isoformat()
-        for key, val in facts:
-            self._conn.execute(
-                """
-                INSERT INTO profile_facts(fact_key, fact_value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(fact_key) DO UPDATE SET
-                    fact_value = excluded.fact_value,
-                    updated_at = excluded.updated_at
-                """,
-                (key, val, now_iso),
-            )
-        self._conn.commit()
-        sync_facts_to_markdown(self._conn, self._profile_path)
+        with get_connection_lock(self._conn):
+            for key, val in facts:
+                self._conn.execute(
+                    """
+                    INSERT INTO profile_facts(fact_key, fact_value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(fact_key) DO UPDATE SET
+                        fact_value = excluded.fact_value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, val, now_iso),
+                )
+            self._conn.commit()
+            sync_facts_to_markdown(self._conn, self._profile_path)
         return len(facts)

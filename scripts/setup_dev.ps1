@@ -76,6 +76,27 @@ foreach ($toolBin in @("C:\Qt\Tools\CMake_64\bin", "C:\Qt\Tools\Ninja")) {
 $null = Import-VcVars64
 $null = Find-QtMsvcKit
 
+function Find-OnnxRuntime {
+    if ($env:ONNXRUNTIME_ROOT -and (Test-Path (Join-Path $env:ONNXRUNTIME_ROOT "include\onnxruntime_cxx_api.h"))) {
+        Write-Host "[OK]   Using ONNXRUNTIME_ROOT=$($env:ONNXRUNTIME_ROOT)"
+        return $env:ONNXRUNTIME_ROOT
+    }
+    $candidates = @(
+        (Join-Path $RepoRoot "third_party\onnxruntime"),
+        "C:\onnxruntime"
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path (Join-Path $c "include\onnxruntime_cxx_api.h")) {
+            $env:ONNXRUNTIME_ROOT = $c
+            Write-Host "[OK]   Found ONNX Runtime: $c"
+            return $c
+        }
+    }
+    Write-Host "[INFO] ONNX Runtime not found; VadWakeword will build in degraded energy-gate mode (set ONNXRUNTIME_ROOT or pass -DJARVIS_FETCH_ONNXRUNTIME=ON)."
+    return $null
+}
+$null = Find-OnnxRuntime
+
 # Setup brain/.venv with pytest
 $VenvDir = Join-Path $RepoRoot "brain\.venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"

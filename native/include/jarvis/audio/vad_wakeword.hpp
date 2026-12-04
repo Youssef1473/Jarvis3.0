@@ -37,6 +37,13 @@ struct WakeWordConfig {
     std::vector<WakeWordSpec> wake_words;
 };
 
+struct VadRuntimeStatus {
+    bool onnx_compiled{false};
+    bool vad_model_loaded{false};
+    std::size_t wakeword_models_loaded{0};
+    bool degraded{false};
+};
+
 /// Consumes 16 kHz mono frames from capture SPSC ring buffer.
 /// Runs Silero VAD (ONNX Runtime C++) first; invokes multi-keyword ONNX spotter
 /// only when speech probability exceeds vad_threshold.
@@ -71,6 +78,8 @@ public:
     [[nodiscard]] CaptureState state() const noexcept;
     [[nodiscard]] std::uint64_t vad_invocations() const noexcept;
     [[nodiscard]] std::uint64_t wakeword_invocations() const noexcept;
+    [[nodiscard]] std::uint64_t utterance_bytes() const noexcept;
+    [[nodiscard]] VadRuntimeStatus status() const noexcept;
 
 private:
     struct OnnxRuntimeState;
@@ -87,8 +96,13 @@ private:
     std::unique_ptr<OnnxRuntimeState> ort_state_;
 
     std::atomic<CaptureState> state_{CaptureState::Idle};
+    std::atomic<bool> reset_silence_requested_{false};
     std::atomic<std::uint64_t> vad_invocations_{0};
     std::atomic<std::uint64_t> wakeword_invocations_{0};
+    std::atomic<std::uint64_t> utterance_bytes_{0};
+    std::atomic<bool> vad_model_loaded_{false};
+    std::atomic<std::size_t> wakeword_models_loaded_{0};
+    std::atomic<bool> degraded_{true};
     std::atomic<bool> running_{false};
 
     HANDLE stop_event_{nullptr};
